@@ -1,0 +1,751 @@
+diff --git a/lib/backup/drive_backup.dart b/lib/backup/drive_backup.dart
+--- a/lib/backup/drive_backup.dart
++++ b/lib/backup/drive_backup.dart
+@@ -6,7 +6,11 @@
+ //    exportieren", nur automatisch, ca. 5 MB je Tag;
+ //  * wöchentlich: komprimierter Datenbank-Schnappschuss
+ //    (cm-health-datenbank-YYYY-MM-DD.db.gz, VACUUM INTO + gzip), die letzten
+-//    vier bleiben im Ordner.
++//    vier bleiben im Ordner;
++//  * v2.4.0: je Kalendermonat ein Archiv (cm-health-archiv-YYYY-MM.db.gz), das
++//    nie gelöscht wird. Rohdaten, die älter als [keepRawDays] sind, werden auf
++//    dem Handy erst entfernt, wenn ihr Archiv am Folgetag in voller Größe im
++//    Ordner liegt und die Zeilenzahl noch stimmt.
+ //
+ // Wohin: In einen Ordner, den der Nutzer einmalig über den Android-Dateidialog
+ // (Storage Access Framework) wählt — z. B. in der Google-Drive-App. Die App
+@@ -29,6 +33,7 @@
+ import 'package:flutter/services.dart';
+ import 'package:path_provider/path_provider.dart';
+ 
++import '../data/day_label.dart';
+ import '../data/db.dart';
+ import '../notify/notification_service.dart';
+ import '../report/heart_report.dart';
+@@ -113,6 +118,14 @@
+   static const _kDoneDays = 'cm_drive_done_days';
+   static const _kLastSummary = 'cm_drive_last_summary';
+   static const _kNotifiedDay = 'cm_drive_notified_day';
++  static const _kPartialDays = 'cm_drive_partial_days';
++  static const _kRepaired = 'cm_drive_repair_240';
++  static const _kHistory = 'cm_drive_history';
++  static const _kArchPending = 'cm_drive_arch_pending';
++  static const _kArchDone = 'cm_drive_arch_done';
++  static const _kArchCheckMs = 'cm_drive_arch_check_ms';
++  static const _kArchNote = 'cm_drive_arch_note';
++  static const _kEdgeDay = 'cm_raw_edge_day'; // auch in derivation_engine.dart
+ 
+   static const int notificationId = 3200;
+   static const Duration tickEvery = Duration(minutes: 15);
+@@ -120,6 +133,9 @@
+   static const int catchUpDays = 7; // so weit holt der Nachtlauf selbst nach
+   static const int keepSnapshots = 4;
+   static const String snapshotPrefix = 'cm-health-datenbank-';
++  static const String archivePrefix = 'cm-health-archiv-';
++  static const int keepRawDays = 60; // jünger bleibt immer auf dem Handy
++  static const int repairDays = 45; // einmalig: gekürzte Tages-CSVs erneuern
+ 
+   final void Function(String) _log;
+   Timer? _timer;
+@@ -152,6 +168,49 @@
+   Set<String> get doneDays {
+     final s = Prefs.getString(_kDoneDays, '');
+     return s.isEmpty ? <String>{} : s.split(',').toSet();
++  }
++
++  /// Gesicherte, aber noch unvollständige Tage (Band war noch nicht so weit).
++  Set<String> get partialDays {
++    final s = Prefs.getString(_kPartialDays, '');
++    return s.isEmpty ? <String>{} : s.split(',').toSet();
++  }
++
++  void _setPartial(String dayId, bool partial) {
++    final all = partialDays;
++    final changed = partial ? all.add(dayId) : all.remove(dayId);
++    if (!changed) return;
++    final sorted = all.toList()..sort();
++    Prefs.setString(_kPartialDays, sorted.join(','));
++  }
++
++  /// Archivierte Monate (YYYY-MM), deren Rohdaten vom Handy entfernt sind.
++  List<String> get archivedMonths {
++    final s = Prefs.getString(_kArchDone, '');
++    return s.isEmpty ? <String>[] : s.split(',');
++  }
++
++  String get archiveNote => Prefs.getString(_kArchNote, '');
++
++  List<String> get history {
++    final s = Prefs.getString(_kHistory, '');
++    return s.isEmpty ? <String>[] : s.split('\n');
++  }
++
++  static String _stamp(DateTime d) {
++    String two(int v) => v.toString().padLeft(2, '0');
++    return '${d.year}-${two(d.month)}-${two(d.day)} '
++        '${two(d.hour)}:${two(d.minute)}';
++  }
++
++  /// Verlauf der letzten Läufe; gleiche Fehler in Folge nur einmal.
++  void _remember(String text) {
++    final flat = text.replaceAll('\n', ' ');
++    final all = history;
++    if (all.isNotEmpty && all.last.endsWith(' | $flat')) return;
++    all.add('${_stamp(DateTime.now())} | $flat');
++    final keep = all.length > 40 ? all.sublist(all.length - 40) : all;
++    Prefs.setString(_kHistory, keep.join('\n'));
+   }
+ 
+   void _markDone(String dayId) {
+@@ -242,19 +301,44 @@
+     if (!enabled || _busy) return;
+     final now = DateTime.now();
+     if (now.hour < nightHour) return; // 0–2 Uhr: Vortag noch nicht „fertig"
+-    final pending = _pendingDays(now, catchUpDays);
++    _repairOnce(now);
++    final edge = await LocalDb.lastDecodedRecTs() ?? 0;
++    if (_busy) return;
++    final pending = _pendingDays(now, repairDays, edge);
+     final snap = weeklyDb && _snapshotDue(now);
+-    if (pending.isEmpty && !snap) return;
+-    _log('[DRIVE] Lauf ($why): Tage=${pending.join(',')} Schnappschuss=$snap');
+-    await _run(days: pending, snapshot: snap, manual: false);
+-  }
+-
+-  List<String> _pendingDays(DateTime now, int back) {
++    final arch = _archiveCheckDue(now);
++    if (pending.isEmpty && !snap && !arch) return;
++    _log('[DRIVE] Lauf ($why): Tage=${pending.join(',')} Schnappschuss=$snap '
++        'Archiv=$arch');
++    await _run(days: pending, snapshot: snap, archive: arch, manual: false);
++  }
++
++  /// v2.4.0: Bis v2.3.1 wurden Tage abgehakt, bevor das Band alles übertragen
++  /// hatte. Die letzten [repairDays] Tage einmalig neu schreiben lassen.
++  void _repairOnce(DateTime now) {
++    if (Prefs.getBool(_kRepaired, false)) return;
++    final from = dayIdOf(DateTime(now.year, now.month, now.day - repairDays));
++    final keep = doneDays.where((d) => d.compareTo(from) < 0).toList()..sort();
++    Prefs.setString(_kDoneDays, keep.join(','));
++    Prefs.setBool(_kRepaired, true);
++    _log('[DRIVE] v2.4.0: Tage ab $from werden einmalig neu gesichert');
++  }
++
++  static bool _dayComplete(String dayId, int edgeSec) {
++    final end = localDayEndSec(dayId);
++    return end != null && edgeSec >= end - 1;
++  }
++
++  List<String> _pendingDays(DateTime now, int back, int edgeSec) {
+     final done = doneDays;
++    final partial = partialDays;
+     final out = <String>[];
+     for (var i = back; i >= 1; i--) {
+       final id = dayIdOf(DateTime(now.year, now.month, now.day - i));
+-      if (!done.contains(id)) out.add(id);
++      if (done.contains(id)) continue;
++      // Schon einmal gesichert, Band aber noch im Rückstand: abwarten.
++      if (partial.contains(id) && !_dayComplete(id, edgeSec)) continue;
++      out.add(id);
+     }
+     return out;
+   }
+@@ -271,7 +355,8 @@
+     if (_busy) return false;
+     final now = DateTime.now();
+     final yesterday = dayIdOf(DateTime(now.year, now.month, now.day - 1));
+-    final days = _pendingDays(now, catchUpDays);
++    final edge = await LocalDb.lastDecodedRecTs() ?? 0;
++    final days = _pendingDays(now, catchUpDays, edge);
+     if (!days.contains(yesterday)) days.add(yesterday);
+     return _run(
+       days: days,
+@@ -283,7 +368,8 @@
+   /// Letzte [n] Tage nachholen (nur noch nicht gesicherte Tage).
+   Future<bool> backfill(int n) async {
+     if (_busy) return false;
+-    final days = _pendingDays(DateTime.now(), n);
++    final edge = await LocalDb.lastDecodedRecTs() ?? 0;
++    final days = _pendingDays(DateTime.now(), n, edge);
+     if (days.isEmpty) {
+       _setSummary('Nachholen: alle Tage der letzten $n Tage sind schon gesichert.');
+       return true;
+@@ -295,6 +381,7 @@
+     required List<String> days,
+     required bool snapshot,
+     required bool manual,
++    bool archive = false,
+   }) async {
+     if (_busy) return false;
+     _busy = true;
+@@ -302,6 +389,7 @@
+     var ok = true;
+     var written = 0;
+     var noData = 0;
++    var incomplete = 0;
+     var bytes = 0;
+     final t0 = DateTime.now();
+     try {
+@@ -314,6 +402,10 @@
+         final id = days[i];
+         _setProgress('Tag ${i + 1}/${days.length}: $id');
+         try {
++          // Datenstand VOR dem Lesen: kommt währenddessen mehr an, wird der Tag
++          // lieber einmal zu viel als zu früh abgehakt.
++          final edge = await LocalDb.lastDecodedRecTs() ?? 0;
++          final complete = _dayComplete(id, edge);
+           final b = await _backupDay(id);
+           if (b == null) {
+             noData++;
+@@ -322,7 +414,14 @@
+             written++;
+             bytes += b;
+           }
+-          _markDone(id);
++          if (complete) {
++            _markDone(id);
++            _setPartial(id, false);
++          } else {
++            incomplete++;
++            _setPartial(id, true);
++            _log('[DRIVE] $id: Band noch im Rückstand — wird nachgeholt');
++          }
+         } on PlatformException catch (e) {
+           // Schreibfehler (Ordner weg, Drive-App hakt): abbrechen, nicht als
+           // erledigt markieren — nächster Tick versucht es erneut.
+@@ -332,6 +431,11 @@
+       if (snapshot) {
+         _setProgress('Datenbank-Schnappschuss …');
+         bytes += await _snapshot();
++      }
++      String? archText;
++      if (archive) {
++        _setProgress('Archiv …');
++        archText = await _archiveStep();
+       }
+       final secs = DateTime.now().difference(t0).inSeconds;
+       Prefs.setInt(_kLastOkMs, DateTime.now().millisecondsSinceEpoch);
+@@ -339,11 +443,14 @@
+       final parts = <String>[
+         if (written > 0) '$written Tag${written == 1 ? '' : 'e'} gesichert',
+         if (noData > 0) '$noData ohne Daten',
++        if (incomplete > 0) '$incomplete noch unvollständig (wird nachgeholt)',
+         if (snapshot) 'DB-Schnappschuss',
++        if (archText != null) archText,
+         '${(bytes / 1048576).toStringAsFixed(1)} MB',
+         '$secs s',
+       ];
+       _setSummary(parts.join(' · '));
++      _remember('ok: ${parts.join(' · ')}');
+       _log('[DRIVE] fertig: ${parts.join(' · ')}');
+     } catch (e) {
+       ok = false;
+@@ -411,6 +518,196 @@
+     }
+   }
+ 
++  // ── Monatsarchiv + Aufräumen (v2.4.0) ─────────────────────────────────────
++
++  bool _archiveCheckDue(DateTime now) {
++    final last = _ms(_kArchCheckMs);
++    return last == null || now.difference(last) > const Duration(hours: 20);
++  }
++
++  /// Erst ein offenes Archiv bestätigen (und dann aufräumen), danach höchstens
++  /// ein neues anlegen. Liefert einen Kurztext für die Zusammenfassung.
++  Future<String?> _archiveStep() async {
++    Prefs.setInt(_kArchCheckMs, DateTime.now().millisecondsSinceEpoch);
++    final out = <String>[];
++    try {
++      if (Prefs.getString(_kArchPending, '').isNotEmpty) {
++        final t = await _confirmArchive();
++        if (t != null) out.add(t);
++      }
++      if (Prefs.getString(_kArchPending, '').isEmpty) {
++        final t = await _createArchive();
++        if (t != null) out.add(t);
++      }
++      final stale = await LocalDb.cmPruneSyncLedger(DateTime.now()
++          .subtract(const Duration(days: 30))
++          .millisecondsSinceEpoch);
++      if (stale > 0) _log('[DRIVE] $stale alte Übertragungsquittungen entfernt');
++    } catch (e) {
++      // Das Archiv darf die tägliche Sicherung nie scheitern lassen. Gelöscht
++      // wird nur nach bestätigtem Archiv, ein Fehler hier kostet also nichts.
++      final msg = '$e'.replaceFirst('Bad state: ', '');
++      Prefs.setString(_kArchNote, 'Fehler: $msg');
++      _log('[DRIVE] Archiv: $msg');
++      out.add('Archiv-Fehler');
++    }
++    return out.isEmpty ? null : out.join(', ');
++  }
++
++  /// Offenes Archiv: name|month|hiSec|hiDay|bytes|oneHz|rr|createdMs
++  Future<String?> _confirmArchive() async {
++    final f = Prefs.getString(_kArchPending, '').split('|');
++    if (f.length != 8) {
++      Prefs.setString(_kArchPending, '');
++      return null;
++    }
++    final name = f[0], month = f[1], hiDay = f[3];
++    final hiSec = int.parse(f[2]), bytes = int.parse(f[4]);
++    final oneHz = int.parse(f[5]), rr = int.parse(f[6]);
++    final created = DateTime.fromMillisecondsSinceEpoch(int.parse(f[7]));
++    final age = DateTime.now().difference(created);
++    if (age < const Duration(hours: 18)) return null;
++
++    final files = await DriveBackupNative.listFiles();
++    final hit = files.any((x) => x.name == name && x.size == bytes);
++    if (!hit) {
++      if (age > const Duration(days: 4)) {
++        Prefs.setString(_kArchPending, ''); // neu anlegen
++        _log('[DRIVE] Archiv $name nicht bestätigt — wird neu angelegt');
++      }
++      Prefs.setString(_kArchNote, '$month: Upload noch nicht bestätigt');
++      return 'Archiv $month wartet auf Upload';
++    }
++    final now = await LocalDb.cmCountBefore(hiSec);
++    if (edgeDayBefore(hiDay) && now.oneHz < oneHz) {
++      // Ein früherer Aufräumlauf wurde unterbrochen: einfach zu Ende führen.
++      _log('[DRIVE] Archiv $name: Aufräumen wird fortgesetzt');
++    } else if (now.oneHz != oneHz || now.rr != rr) {
++      Prefs.setString(_kArchPending, '');
++      _log('[DRIVE] Archiv $name veraltet (${now.oneHz}/$oneHz, ${now.rr}/$rr) '
++          '— wird neu angelegt');
++      return 'Archiv $month wird erneuert';
++    }
++
++    // Tageweise löschen, damit der Band-Sync dazwischen schreiben kann.
++    _setProgress('Räume $month auf …');
++    Prefs.setString(_kEdgeDay, hiDay);
++    var deleted = 0;
++    final (first, _) = await LocalDb.firstAndLastRecordTs();
++    var day = DateTime.fromMillisecondsSinceEpoch((first ?? hiSec) * 1000);
++    while (true) {
++      day = DateTime(day.year, day.month, day.day + 1);
++      final cut = day.millisecondsSinceEpoch ~/ 1000;
++      if (cut >= hiSec) break;
++      deleted += await LocalDb.pruneDecodedBeforeRecTs(cut);
++      await Future<void>.delayed(const Duration(milliseconds: 200));
++    }
++    deleted += await LocalDb.pruneDecodedBeforeRecTs(hiSec);
++    await LocalDb.cmCheckpoint();
++    final done = {...archivedMonths, month}.toList()..sort();
++    Prefs.setString(_kArchDone, done.join(','));
++    Prefs.setString(_kArchPending, '');
++    Prefs.setString(_kArchNote, '$month archiviert und aufgeräumt');
++    _log('[DRIVE] Archiv $name bestätigt, $deleted Zeilen vom Handy entfernt');
++    return '$month aufgeräumt';
++  }
++
++  /// true, wenn das Aufräumen bis [hiDay] schon einmal begonnen wurde.
++  static bool edgeDayBefore(String hiDay) =>
++      Prefs.getString(_kEdgeDay, '') == hiDay;
++
++  Future<String?> _createArchive() async {
++    final (first, last) = await LocalDb.firstAndLastRecordTs();
++    if (first == null || last == null) return null;
++    final start = DateTime.fromMillisecondsSinceEpoch(first * 1000);
++    final hi = DateTime(start.year, start.month + 1);
++    final hiSec = hi.millisecondsSinceEpoch ~/ 1000;
++    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
++    final ref = last < nowSec ? last : nowSec;
++    if (hiSec + keepRawDays * 86400 > ref) return null; // noch zu jung
++    final hiDay = dayIdOf(hi);
++    final month = dayIdOf(start).substring(0, 7);
++    final open = await LocalDb.cmUnfinishedDaysBefore(hiSec, hiDay);
++    if (open.isNotEmpty) {
++      Prefs.setString(_kArchNote,
++          '$month: ${open.length} Tag(e) noch nicht fertig berechnet');
++      _log('[DRIVE] Archiv $month wartet: ${open.join(',')}');
++      return null;
++    }
++    // Ein vorhandenes Archiv nie überschreiben (z. B. nach einem Import).
++    final names = {for (final x in await DriveBackupNative.listFiles()) x.name};
++    var name = '$archivePrefix$month.db.gz';
++    for (var i = 2; names.contains(name); i++) {
++      name = '$archivePrefix$month-$i.db.gz';
++    }
++    _setProgress('Archiviere $month …');
++    final a = await LocalDb.cmBuildArchive(hiSec, hiDay);
++    final src = a.path;
++    final gz = '$src.gz';
++    try {
++      await Isolate.run(() => _gzipFile(src, gz));
++      await Isolate.run(() => _verifyGzip(src, gz));
++      final size = await File(gz).length();
++      final written =
++          await DriveBackupNative.writeFile(name, 'application/gzip', gz);
++      if (written != size) {
++        throw StateError(
++            'Archiv $month: nur $written von $size Bytes geschrieben.');
++      }
++      Prefs.setString(
++          _kArchPending,
++          '$name|$month|$hiSec|$hiDay|$size|${a.oneHz}|${a.rr}|'
++          '${DateTime.now().millisecondsSinceEpoch}');
++      Prefs.setString(_kArchNote, '$month: hochgeladen, wird morgen geprüft');
++      _log('[DRIVE] Archiv $name: ${(size / 1048576).toStringAsFixed(1)} MB, '
++          '${a.oneHz} Pulswerte, ${a.rr} Herzschläge');
++      return 'Archiv $month angelegt';
++    } finally {
++      for (final p in [src, gz]) {
++        try {
++          final f = File(p);
++          if (await f.exists()) await f.delete();
++        } catch (_) {}
++      }
++    }
++  }
++
++  /// Entpackt [gz] vollständig (prüft damit die CRC) und vergleicht die Länge.
++  static Future<void> _verifyGzip(String src, String gz) async {
++    var n = 0;
++    await for (final c in File(gz).openRead().transform(gzip.decoder)) {
++      n += c.length;
++    }
++    if (n != await File(src).length()) {
++      throw StateError('Archiv beschädigt (Prüfung nach dem Packen).');
++    }
++  }
++
++  /// Entpackt eine .gz-Datei ins Temp-Verzeichnis; null, wenn es keine ist.
++  static Future<String?> unpackIfGzip(String path) async {
++    final head = <int>[];
++    await for (final c in File(path).openRead(0, 2)) {
++      head.addAll(c);
++    }
++    if (head.length < 2 || head[0] != 0x1f || head[1] != 0x8b) return null;
++    final dst = '${(await getTemporaryDirectory()).path}/'
++        'cm_import_${DateTime.now().millisecondsSinceEpoch}.db';
++    try {
++      await Isolate.run(() => _gunzipFile(path, dst));
++    } catch (_) {
++      try {
++        await File(dst).delete();
++      } catch (_) {}
++      rethrow;
++    }
++    return dst;
++  }
++
++  static Future<void> _gunzipFile(String src, String dst) async {
++    final out = File(dst).openWrite();
++    await File(src).openRead().transform(gzip.decoder).pipe(out);
++  }
++
+   static Future<void> _gzipFile(String src, String dst) async {
+     final out = File(dst).openWrite();
+     await File(src).openRead().transform(gzip.encoder).pipe(out);
+@@ -449,6 +746,7 @@
+     final clean = msg.replaceFirst('Bad state: ', '');
+     Prefs.setString(_kLastError, clean);
+     Prefs.setInt(_kLastErrorMs, DateTime.now().millisecondsSinceEpoch);
++    _remember('FEHLER: $clean');
+     _log('[DRIVE] FEHLER: $clean');
+     notifyListeners();
+     if (!notify) return;
+@@ -475,6 +773,22 @@
+     final d = doneDays.toList()..sort();
+     b.writeln('gesicherte Tage: ${d.length}'
+         '${d.isEmpty ? '' : ' (${d.first} … ${d.last})'}');
++    final now = DateTime.now();
++    final missing = [
++      for (var i = 14; i >= 1; i--)
++        dayIdOf(DateTime(now.year, now.month, now.day - i)),
++    ].where((x) => !doneDays.contains(x)).toList();
++    b.writeln('fehlende Tage (letzte 14): '
++        '${missing.isEmpty ? 'keine' : missing.join(', ')}');
++    b.writeln('unvollständig gesichert: '
++        '${partialDays.isEmpty ? 'keine' : partialDays.join(', ')}');
++    b.writeln('Archiv: '
++        '${archivedMonths.isEmpty ? 'noch keins' : archivedMonths.join(', ')}'
++        '${archiveNote.isEmpty ? '' : ' · $archiveNote'}');
++    b.writeln('Verlauf (neueste zuerst):');
++    for (final h in history.reversed) {
++      b.writeln('  $h');
++    }
+     return b.toString();
+   }
+ }
+diff --git a/lib/compute/derivation_engine.dart b/lib/compute/derivation_engine.dart
+--- a/lib/compute/derivation_engine.dart
++++ b/lib/compute/derivation_engine.dart
+@@ -32,6 +32,7 @@
+ import 'package:firebase_performance/firebase_performance.dart';
+ 
+ import '../data/db.dart';
++import '../state/prefs.dart';
+ import '../data/day_label.dart';
+ import '../notify/notification_center.dart';
+ import '../notify/notification_event.dart';
+@@ -1057,6 +1058,9 @@
+         return 0;
+       }
+       final finalized = await LocalDb.finalizedDayIds(kAlgoVersion);
++      // CM v2.4.0: Dem ersten Tag nach dem Aufräumen fehlt der Vorabend (Schlaf-
++      // beginn) — nie neu berechnen, sein fertiges Ergebnis bleibt stehen.
++      final edgeDay = Prefs.getString('cm_raw_edge_day', '');
+       // A user sleep override (manual / confirmed) must take effect even on a
+       // FINALIZED (locked) day — it's the user's word. Force those back into the
+       // todo set. (No-raw days are guarded in the per-day loop so we never
+@@ -1068,7 +1072,9 @@
+       };
+       final todoDays = [
+         for (final day in scope.targetDays)
+-          if (!finalized.contains(day) || overrideDays.contains(day)) day,
++          if (day != edgeDay &&
++              (!finalized.contains(day) || overrideDays.contains(day)))
++            day,
+       ];
+       if (todoDays.isEmpty) {
+         _log('derive: all days finalized — nothing to do');
+@@ -1255,7 +1261,9 @@
+       final finalized = await LocalDb.finalizedDayIds(kAlgoVersion);
+       final todoDays = [
+         for (final day in scope.targetDays)
+-          if (force || !finalized.contains(day)) day,
++          if (day != Prefs.getString('cm_raw_edge_day', '') &&
++              (force || !finalized.contains(day)))
++            day,
+       ];
+       if (todoDays.isEmpty) {
+         _log('derive selected: all days finalized — nothing to do');
+@@ -3299,12 +3307,10 @@
+       _log('prune skipped — ${pending.length} day(s) not yet derived');
+       return;
+     }
+-    final cutoffSec = dataNowSec - rawRetentionDays * 86400;
+-    if (cutoffSec <= 0) return;
+-    final deleted = await LocalDb.pruneDecodedBeforeRecTs(cutoffSec);
+-    if (deleted > 0) {
+-      _log('pruned $deleted decoded rows with rec_ts < $cutoffSec');
+-    }
++    // CM Health v2.4.0: Rohdaten löscht AUSSCHLIESSLICH die Drive-Sicherung,
++    // und nur Monate, deren Archiv in Drive bestätigt ist (drive_backup.dart).
++    // Das Original löschte hier nach „Daten neu analysieren" alles, was älter
++    // als [rawRetentionDays] war.
+     // Superseded generations of the recomputable per-day intermediates. Runs
+     // here rather than inside the decoded prune so it stays off the path to a
+     // durable commit.
+diff --git a/lib/data/db.dart b/lib/data/db.dart
+--- a/lib/data/db.dart
++++ b/lib/data/db.dart
+@@ -3292,6 +3292,115 @@
+     return dest;
+   }
+ 
++  /// CM Health v2.4.0 — Archivdatei mit allen Rohdaten VOR [hiSec].
++  ///
++  /// Arbeitet auf einer VACUUM-INTO-Kopie, nie auf der laufenden Datenbank.
++  /// Liefert Pfad sowie die Zahl der 1-Hz- und RR-Zeilen, die im Archiv stehen;
++  /// weicht sie von der Kopie ab, wird abgebrochen.
++  static Future<({String path, int oneHz, int rr})> cmBuildArchive(
++    int hiSec,
++    String hiDay,
++  ) async {
++    final copy = await exportCopy();
++    final dest = '$copy.archiv';
++    Database? src;
++    var ok = false;
++    try {
++      final f = File(dest);
++      if (await f.exists()) await f.delete();
++      src = await openDatabase(copy, singleInstance: false);
++      await src.execute('ATTACH DATABASE ? AS arch', [dest]);
++      final filtered = <String, String>{
++        'decoded_onehz': 'rec_ts < $hiSec',
++        'decoded_rr': 'rr_ts_ms < ${hiSec * 1000}',
++        'events': 'ts < $hiSec',
++        'band_events': 'ts < $hiSec',
++        'band_battery': 'ts < $hiSec',
++        'sessions': 'start_ts < $hiSec',
++        'day_result': "day_id < '$hiDay'",
++        'metric_series': "date < '$hiDay'",
++      };
++      for (final e in filtered.entries) {
++        await src.execute('CREATE TABLE arch.${e.key} AS '
++            'SELECT * FROM main.${e.key} WHERE ${e.value}');
++      }
++      final db = src;
++      Future<int> count(String sql) async =>
++          Sqflite.firstIntValue(await db.rawQuery(sql)) ?? -1;
++      final oneHz = await count('SELECT COUNT(*) FROM arch.decoded_onehz');
++      final rr = await count('SELECT COUNT(*) FROM arch.decoded_rr');
++      final oneHzSrc = await count(
++          'SELECT COUNT(*) FROM main.decoded_onehz WHERE rec_ts < $hiSec');
++      final rrSrc = await count('SELECT COUNT(*) FROM main.decoded_rr '
++          'WHERE rr_ts_ms < ${hiSec * 1000}');
++      if (oneHz <= 0 || oneHz != oneHzSrc || rr != rrSrc) {
++        throw StateError('Archiv unvollständig: $oneHz/$oneHzSrc Pulswerte, '
++            '$rr/$rrSrc Herzschläge.');
++      }
++      ok = true;
++      return (path: dest, oneHz: oneHz, rr: rr);
++    } finally {
++      await src?.close();
++      for (final path in [copy, if (!ok) dest]) {
++        try {
++          final f = File(path);
++          if (await f.exists()) await f.delete();
++        } catch (_) {}
++      }
++    }
++  }
++
++  /// Zeilen vor [hiSec] in der laufenden Datenbank (Gegenprobe vor dem Löschen).
++  static Future<({int oneHz, int rr})> cmCountBefore(int hiSec) async {
++    final db = await instance;
++    final a = Sqflite.firstIntValue(await db.rawQuery(
++        'SELECT COUNT(*) FROM decoded_onehz WHERE rec_ts < ?', [hiSec]));
++    final b = Sqflite.firstIntValue(await db.rawQuery(
++        'SELECT COUNT(*) FROM decoded_rr WHERE rr_ts_ms < ?', [hiSec * 1000]));
++    return (oneHz: a ?? -1, rr: b ?? -1);
++  }
++
++  /// Tage vor [hiDay], die Rohdaten, aber kein fertiges Tagesergebnis haben.
++  static Future<List<String>> cmUnfinishedDaysBefore(
++    int hiSec,
++    String hiDay,
++  ) async {
++    final db = await instance;
++    final raw = await db.rawQuery(
++      "SELECT DISTINCT date(rec_ts, 'unixepoch', 'localtime') AS d "
++      'FROM decoded_onehz WHERE rec_ts > 0 AND rec_ts < ?',
++      [hiSec],
++    );
++    final fin = await db.rawQuery(
++      'SELECT DISTINCT day_id AS d FROM day_result '
++      'WHERE finalized = 1 AND day_id < ?',
++      [hiDay],
++    );
++    final done = {for (final r in fin) '${r['d']}'};
++    return [
++      for (final r in raw)
++        if (!done.contains('${r['d']}')) '${r['d']}',
++    ]..sort();
++  }
++
++  /// Alte, längst bestätigte Übertragungsquittungen entfernen.
++  static Future<int> cmPruneSyncLedger(int beforeMs) async {
++    final db = await instance;
++    return db.delete(
++      'sync_ledger',
++      where: "kind = 'historical_batch' AND status = 'acked' AND created_at < ?",
++      whereArgs: [beforeMs],
++    );
++  }
++
++  /// WAL leeren, damit die Datei nach dem Aufräumen wirklich kleiner wird.
++  static Future<void> cmCheckpoint() async {
++    try {
++      final db = await instance;
++      await db.rawQuery('PRAGMA wal_checkpoint(TRUNCATE)');
++    } catch (_) {}
++  }
++
+   static Future<int> databaseFileBytes() async {
+     final dir = await getDatabasesPath();
+     final path = p.join(dir, dbName);
+diff --git a/lib/state/app_state.dart b/lib/state/app_state.dart
+--- a/lib/state/app_state.dart
++++ b/lib/state/app_state.dart
+@@ -392,7 +392,18 @@
+   /// Another device's exported OpenStrap DB (.db) → merge into the local store.
+   /// Returns total rows copied across tables.
+   Future<int> importEdgeBackup(String path) async {
+-    final counts = await LocalDb.importFromDbFile(path);
++    // CM v2.4.0: .db.gz (Drive-Schnappschuss/Archiv) direkt annehmen.
++    final unpacked = await DriveBackupService.unpackIfGzip(path);
++    final Map<String, int> counts;
++    try {
++      counts = await LocalDb.importFromDbFile(unpacked ?? path);
++    } finally {
++      if (unpacked != null) {
++        try {
++          await File(unpacked).delete();
++        } catch (_) {}
++      }
++    }
+     // Imported rows include derived day_result/metric_series → refresh rollups.
+     try {
+       await _derive.finalizeImport(_profile);
+diff --git a/lib/ui/backup/drive_backup_screen.dart b/lib/ui/backup/drive_backup_screen.dart
+--- a/lib/ui/backup/drive_backup_screen.dart
++++ b/lib/ui/backup/drive_backup_screen.dart
+@@ -139,7 +139,7 @@
+               _switch(
+                 'Wöchentlich Datenbank-Schnappschuss',
+                 'Komplette Datenbank komprimiert (.db.gz, je nach Größe '
+-                    '50–150 MB); die letzten ${DriveBackupService.keepSnapshots} '
++                    'mehrere hundert MB); die letzten ${DriveBackupService.keepSnapshots} '
+                     'bleiben im Ordner. Wiederherstellen über „Daten importieren".',
+                 svc.weeklyDb,
+                 hasFolder && !busy ? (v) => svc.setWeeklyDb(v) : null,
+@@ -175,6 +175,15 @@
+               if (svc.lastSummary.isNotEmpty) _kv('Zuletzt', svc.lastSummary),
+               _kv('Letzter Schnappschuss', _fmt(svc.lastSnapshotAt)),
+               _kv('Gesicherte Tage', '${svc.doneDays.length}'),
++              if (svc.partialDays.isNotEmpty)
++                _kv('Wird nachgeholt', svc.partialDays.join(', ')),
++              _kv(
++                  'Archiv',
++                  svc.archivedMonths.isEmpty
++                      ? 'noch keins'
++                      : svc.archivedMonths.join(', ')),
++              if (svc.archiveNote.isNotEmpty)
++                _kv('Archiv-Status', svc.archiveNote),
+               if (svc.lastError.isNotEmpty)
+                 Padding(
+                   padding: const EdgeInsets.only(top: Sp.x2),
+@@ -235,7 +244,12 @@
+           'Die Sicherung läuft in der App selbst (kein Hintergrund-Job des '
+           'Systems): solange die App mit dem Band verbunden ist, prüft sie alle '
+           '15 Minuten, ob der Vortag gesichert ist. Dateien gleichen Namens '
+-          'werden überschrieben, daher bleibt der Ordner sauber.',
++          'werden überschrieben, daher bleibt der Ordner sauber.\n\n'
++          'Rohdaten bleiben mindestens ${DriveBackupService.keepRawDays} Tage '
++          'auf dem Handy. Ältere Monate legt die App als Archiv '
++          '(cm-health-archiv-…) in den Ordner und entfernt sie erst vom Handy, '
++          'wenn das Archiv dort bestätigt ist. Archive werden nie gelöscht, '
++          'Tageswerte und Trainings bleiben immer in der App.',
+           style: AppText.captionMuted,
+         ),
+       ],
+diff --git a/lib/ui/import/import_screen.dart b/lib/ui/import/import_screen.dart
+--- a/lib/ui/import/import_screen.dart
++++ b/lib/ui/import/import_screen.dart
+@@ -183,7 +183,8 @@
+           ImportOptionCard(
+             icon: OsIcon.server,
+             title: 'Aus CM Health-Backup importieren',
+-            body: 'Eine .db, exportiert von einem anderen CM Health-Gerät.',
++            body: 'Eine .db oder .db.gz — Export, Schnappschuss oder Archiv '
++                'aus der Drive-Sicherung.',
+             onTap: _locked ? null : _importEdge,
+           ),
+           const SizedBox(height: Sp.x3),
+diff --git a/lib/ui/profile/diagnose_export.dart b/lib/ui/profile/diagnose_export.dart
+--- a/lib/ui/profile/diagnose_export.dart
++++ b/lib/ui/profile/diagnose_export.dart
+@@ -123,7 +123,7 @@
+   buf.writeln('');
+ 
+   // ── CM Health v2.3.1: Sicherung nach Drive ──
+-  buf.writeln('── Sicherung nach Drive (v2.3.1) ──');
++  buf.writeln('── Sicherung nach Drive (v2.4.0) ──');
+   try {
+     buf.write(app.driveBackup.diagnoseText());
+   } catch (e) {
+diff --git a/pubspec.yaml b/pubspec.yaml
+--- a/pubspec.yaml
++++ b/pubspec.yaml
+@@ -6,7 +6,7 @@
+ # Watch App" targets in ios/Runner.xcodeproj/project.pbxproj — they aren't wired
+ # to FLUTTER_BUILD_NAME/FLUTTER_BUILD_NUMBER. See guides/IOS_INSTALLATION.md
+ # "Version Numbers".
+-version: 2.3.1+131
++version: 2.4.0+140
+ 
+ environment:
+   sdk: ^3.11.4
