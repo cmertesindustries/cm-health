@@ -1,0 +1,2098 @@
+diff --git a/android/app/src/main/kotlin/wtf/openstrap/openstrap_edge/BackupBridge.kt b/android/app/src/main/kotlin/wtf/openstrap/openstrap_edge/BackupBridge.kt
+--- a/android/app/src/main/kotlin/wtf/openstrap/openstrap_edge/BackupBridge.kt
++++ b/android/app/src/main/kotlin/wtf/openstrap/openstrap_edge/BackupBridge.kt
+@@ -12,6 +12,7 @@
+ import io.flutter.plugin.common.MethodChannel
+ import java.io.File
+ import java.io.FileInputStream
++import java.io.FileOutputStream
+ 
+ /**
+  * CM Health v2.3.1 — Sicherung nach Google Drive (oder jeden anderen
+@@ -57,6 +58,11 @@
+                             val mime = call.argument<String>("mime") ?: "application/octet-stream"
+                             val path = call.argument<String>("path")!!
+                             runOff(result) { writeFile(app, name, mime, File(path)) }
++                        }
++                        "readFile" -> {
++                            val name = call.argument<String>("name")!!
++                            val path = call.argument<String>("path")!!
++                            runOff(result) { readFile(app, name, File(path)) }
+                         }
+                         "listFiles" -> runOff(result) { listFiles(app) }
+                         "deleteFile" -> {
+@@ -253,6 +259,16 @@
+         return written
+     }
+ 
++    /** v2.5.0: Kopiert [name] aus dem Ordner nach [dst]; liefert die Bytes. */
++    private fun readFile(app: Context, name: String, dst: File): Long {
++        val tree = requireTree(app)
++        val doc = findChild(app, tree, name)
++            ?: throw IllegalStateException("Datei fehlt im Ordner: $name")
++        val input = app.contentResolver.openInputStream(doc)
++            ?: throw IllegalStateException("Kein Lesezugriff: $name")
++        return input.use { i -> FileOutputStream(dst).use { o -> i.copyTo(o) } }
++    }
++
+     /** Alle Dateien im Ordner: name, size, modified (ms). */
+     private fun listFiles(app: Context): List<Map<String, Any?>> {
+         val tree = requireTree(app)
+diff --git a/lib/backup/drive_backup.dart b/lib/backup/drive_backup.dart
+--- a/lib/backup/drive_backup.dart
++++ b/lib/backup/drive_backup.dart
+@@ -82,6 +82,13 @@
+   static Future<int> writeFile(String name, String mime, String path) async {
+     final n = await _ch.invokeMethod<dynamic>(
+         'writeFile', {'name': name, 'mime': mime, 'path': path});
++    return (n as num?)?.toInt() ?? 0;
++  }
++
++  /// Kopiert [name] aus dem Ordner in die lokale Datei [path] (v2.5.0).
++  static Future<int> readFile(String name, String path) async {
++    final n = await _ch
++        .invokeMethod<dynamic>('readFile', {'name': name, 'path': path});
+     return (n as num?)?.toInt() ?? 0;
+   }
+ 
+diff --git a/lib/state/app_state.dart b/lib/state/app_state.dart
+--- a/lib/state/app_state.dart
++++ b/lib/state/app_state.dart
+@@ -56,6 +56,8 @@
+ import '../gps/screen_wake.dart';
+ import '../data/local_repository_impl.dart';
+ import '../backup/drive_backup.dart';
++import '../training/training_model.dart' show Training;
++import '../training/training_service.dart';
+ import '../notify/battery_forecast.dart';
+ import '../notify/notification_center.dart';
+ import '../notify/notification_event.dart';
+@@ -162,6 +164,28 @@
+   late final WakeEngine wakeEngine; // CM Health v2.1.0 Handy-Wecker
+   late final DriveBackupService driveBackup =
+       DriveBackupService(log: _log); // CM Health v2.3.1 Drive-Sicherung
++  late final TrainingService training = TrainingService(
++    log: _log,
++    aufVergessen: _cmVergessenesTraining,
++  ); // CM Health v2.5.0 Trainingsplan
++
++  /// Vergessenes Training: Aufzeichnung stoppen und auf den letzten Satz kürzen.
++  Future<void> _cmVergessenesTraining(Training t) async {
++    final id = t.workoutId;
++    if (id == null || !t.eigeneAufzeichnung || activeWorkout?.workoutId != id) {
++      return;
++    }
++    await stopWorkout();
++    final row = await LocalDb.session(id);
++    final ende = t.ende;
++    if (row == null || ende == null) return;
++    await LocalDb.putSession({
++      ...row,
++      'status': 'done',
++      'end_ts': ende.millisecondsSinceEpoch ~/ 1000,
++      'duration_min': ende.difference(t.start).inMinutes,
++    });
++  }
+ 
+   /// Relay selected phone-app notifications to the strap as a buzz (Android only).
+   /// Exposed for the settings UI; buzzes via the live BLE engine when connected.
+@@ -1151,6 +1175,7 @@
+     _alarmGraceTimer = null;
+     wakeEngine.dispose(); // CM Health v2.1.0 — Weck-Timer einsammeln
+     driveBackup.dispose(); // CM Health v2.3.1 — Sicherungs-Timer einsammeln
++    training.dispose(); // CM Health v2.5.0
+     _spotTimer?.cancel();
+     _spotTimer = null;
+     _breathingRecomputeTimer?.cancel();
+@@ -1848,6 +1873,7 @@
+     unawaited(_cmPurgePhantomDaysOnce());
+     await wakeEngine.init();
+     await driveBackup.init(); // CM v2.3.1: nächtliche Drive-Sicherung planen
++    unawaited(training.init()); // CM v2.5.0: Trainingsplan und Protokoll
+     // Band-gesture mapping: load the saved action + query native capabilities so the
+     // settings UI knows what this platform supports. Best-effort, non-blocking.
+     unawaited(gestureSettings.bootstrap());
+diff --git a/lib/training/training_model.dart b/lib/training/training_model.dart
+new file mode 100644
+--- /dev/null
++++ b/lib/training/training_model.dart
+@@ -0,0 +1,433 @@
++// CM Health v2.5.0 — Trainingsplan und Trainingsprotokoll (reines Datenmodell).
++//
++// Der Plan kommt als JSON aus dem Drive-Ordner, das Ergebnis geht als JSON
++// dorthin zurück. Beide Formate tragen "format": 1.
++
++/// Gewicht ohne überflüssige Nullen, mit Komma: 20 → "20", 22.5 → "22,5".
++String kgZahl(double v) {
++  var s = v.abs().toStringAsFixed(2);
++  while (s.endsWith('0')) {
++    s = s.substring(0, s.length - 1);
++  }
++  if (s.endsWith('.')) s = s.substring(0, s.length - 1);
++  return s.replaceAll('.', ',');
++}
++
++String _zwei(int v) => v.toString().padLeft(2, '0');
++
++String datumIso(DateTime d) => '${d.year}-${_zwei(d.month)}-${_zwei(d.day)}';
++
++String datumKurz(DateTime d) => '${_zwei(d.day)}.${_zwei(d.month)}.';
++
++/// Ortszeit mit Zeitzone, z. B. 2026-12-31T18:05:09+01:00.
++String zeitIso(DateTime d) {
++  final l = d.toLocal();
++  final off = l.timeZoneOffset;
++  final min = off.inMinutes.abs();
++  return '${datumIso(l)}T${_zwei(l.hour)}:${_zwei(l.minute)}:${_zwei(l.second)}'
++      '${off.isNegative ? '-' : '+'}${_zwei(min ~/ 60)}:${_zwei(min % 60)}';
++}
++
++int _ganz(dynamic v, int ersatz) => v is num ? v.round() : ersatz;
++double _komma(dynamic v, double ersatz) => v is num ? v.toDouble() : ersatz;
++String _text(dynamic v) => v is String ? v.trim() : '';
++
++DateTime? _zeit(dynamic v) =>
++    v is String ? DateTime.tryParse(v)?.toLocal() : null;
++
++/// Was beim letzten Mal geschafft wurde.
++class LetztesMal {
++  final DateTime datum;
++  final double kg;
++  final List<int> wdh;
++  const LetztesMal(this.datum, this.kg, this.wdh);
++
++  static LetztesMal? fromJson(dynamic j) {
++    if (j is! Map) return null;
++    final d = _zeit(j['datum']);
++    final w = j['wdh'];
++    if (d == null || w is! List) return null;
++    return LetztesMal(d, _komma(j['gewicht_kg'], 0),
++        [for (final x in w) if (x is num) x.round()]);
++  }
++
++  Map<String, dynamic> toJson() =>
++      {'datum': datumIso(datum), 'gewicht_kg': kg, 'wdh': wdh};
++}
++
++class UebungPlan {
++  final String id;
++  final String name;
++  final int saetze;
++  final int wdhMin;
++  final int wdhMax;
++  final double gewichtKg;
++  final bool koerpergewicht;
++  final int hanteln; // 2 = Gewicht gilt je Kurzhantel, Anzeige "2 × 20 kg"
++  final double schrittKg;
++  final String wdhZusatz; // "je Seite", "je Richtung"
++  final String gewichtZusatz; // "je Seite"
++  final String hinweis;
++  final String animation; // Kennung in der 3D-Seite, leer = keine
++  final bool video;
++  final LetztesMal? letztes;
++
++  const UebungPlan({
++    required this.id,
++    required this.name,
++    required this.saetze,
++    required this.wdhMin,
++    required this.wdhMax,
++    required this.gewichtKg,
++    required this.koerpergewicht,
++    required this.hanteln,
++    required this.schrittKg,
++    required this.wdhZusatz,
++    required this.gewichtZusatz,
++    required this.hinweis,
++    required this.animation,
++    required this.video,
++    required this.letztes,
++  });
++
++  factory UebungPlan.fromJson(Map<dynamic, dynamic> j) {
++    final id = _text(j['id']);
++    if (id.isEmpty) throw const FormatException('Übung ohne id');
++    final name = _text(j['name']);
++    final a = _ganz(j['wdh_min'], 1).clamp(0, 999).toInt();
++    final b = _ganz(j['wdh_max'], a).clamp(a, 999).toInt();
++    final schritt = _komma(j['schritt_kg'], 2.5);
++    return UebungPlan(
++      id: id,
++      name: name.isEmpty ? id : name,
++      saetze: _ganz(j['saetze'], 3).clamp(1, 20).toInt(),
++      wdhMin: a,
++      wdhMax: b,
++      gewichtKg: _komma(j['gewicht_kg'], 0),
++      koerpergewicht: j['koerpergewicht'] == true,
++      hanteln: _ganz(j['hanteln'], 1),
++      schrittKg: schritt > 0 ? schritt : 2.5,
++      wdhZusatz: _text(j['wdh_zusatz']),
++      gewichtZusatz: _text(j['gewicht_zusatz']),
++      hinweis: _text(j['hinweis']),
++      animation: _text(j['animation']),
++      video: j['video'] == true,
++      letztes: LetztesMal.fromJson(j['letztes']),
++    );
++  }
++
++  Map<String, dynamic> toJson() => {
++        'id': id,
++        'name': name,
++        'saetze': saetze,
++        'wdh_min': wdhMin,
++        'wdh_max': wdhMax,
++        'gewicht_kg': gewichtKg,
++        'koerpergewicht': koerpergewicht,
++        'hanteln': hanteln,
++        'schritt_kg': schrittKg,
++        'wdh_zusatz': wdhZusatz,
++        'gewicht_zusatz': gewichtZusatz,
++        'hinweis': hinweis,
++        'animation': animation,
++        'video': video,
++        if (letztes != null) 'letztes': letztes!.toJson(),
++      };
++
++  /// "3–5 je Seite"
++  String get wdhText {
++    final z = wdhMin == wdhMax ? '$wdhMin' : '$wdhMin–$wdhMax';
++    return wdhZusatz.isEmpty ? z : '$z $wdhZusatz';
++  }
++
++  /// "2 × 20 kg", "Körpergewicht", "Körpergewicht + 5 kg", "25 kg je Seite"
++  String gewichtText(double kg) {
++    if (koerpergewicht) {
++      if (kg == 0) return 'Körpergewicht';
++      return 'Körpergewicht ${kg > 0 ? '+' : '−'} ${kgZahl(kg)} kg';
++    }
++    final z = hanteln > 1 ? '$hanteln × ${kgZahl(kg)} kg' : '${kgZahl(kg)} kg';
++    return gewichtZusatz.isEmpty ? z : '$z $gewichtZusatz';
++  }
++
++  /// Kurzform für die Satz-Knöpfe: "20 kg", "KG", "KG+5"
++  String gewichtKurz(double kg) {
++    if (!koerpergewicht) return '${kgZahl(kg)} kg';
++    if (kg == 0) return 'KG';
++    return 'KG${kg > 0 ? '+' : '−'}${kgZahl(kg)}';
++  }
++}
++
++class TrainingsTag {
++  final String id;
++  final String name;
++  final int wochentag; // 1 = Montag … 7 = Sonntag, 0 = ohne festen Tag
++  final List<UebungPlan> uebungen;
++  const TrainingsTag(this.id, this.name, this.wochentag, this.uebungen);
++
++  factory TrainingsTag.fromJson(Map<dynamic, dynamic> j) {
++    final id = _text(j['id']);
++    final u = j['uebungen'];
++    if (id.isEmpty || u is! List || u.isEmpty) {
++      throw const FormatException('Trainingstag ohne id oder Übungen');
++    }
++    final name = _text(j['name']);
++    return TrainingsTag(
++      id,
++      name.isEmpty ? id : name,
++      _ganz(j['wochentag'], 0),
++      [for (final x in u) if (x is Map) UebungPlan.fromJson(x)],
++    );
++  }
++
++  Map<String, dynamic> toJson() => {
++        'id': id,
++        'name': name,
++        'wochentag': wochentag,
++        'uebungen': [for (final u in uebungen) u.toJson()],
++      };
++
++  int get saetzeGesamt => uebungen.fold(0, (s, u) => s + u.saetze);
++}
++
++class TrainingsPlan {
++  final DateTime? stand;
++  final String notiz;
++  final String animationDatei;
++  final String videoDatei;
++  final List<TrainingsTag> tage;
++  const TrainingsPlan(
++      this.stand, this.notiz, this.animationDatei, this.videoDatei, this.tage);
++
++  factory TrainingsPlan.fromJson(dynamic j) {
++    if (j is! Map) throw const FormatException('Plan ist kein Objekt');
++    if (_ganz(j['format'], 0) != 1) {
++      throw const FormatException('Unbekanntes Planformat');
++    }
++    final t = j['tage'];
++    if (t is! List || t.isEmpty) throw const FormatException('Plan ohne Tage');
++    final m = j['medien'];
++    final medien = m is Map ? m : const <String, dynamic>{};
++    return TrainingsPlan(
++      _zeit(j['stand']),
++      _text(j['notiz']),
++      _text(medien['animation']),
++      _text(medien['video']),
++      [for (final x in t) if (x is Map) TrainingsTag.fromJson(x)],
++    );
++  }
++
++  /// Heutiger Trainingstag, sonst der nächste. [heuteErledigt] überspringt
++  /// den heutigen, wenn er schon trainiert wurde.
++  int vorschlag(DateTime jetzt, {bool heuteErledigt = false}) {
++    var best = 0;
++    var abstand = 99;
++    for (var i = 0; i < tage.length; i++) {
++      final w = tage[i].wochentag;
++      if (w < 1 || w > 7) continue;
++      var d = (w - jetzt.weekday + 7) % 7;
++      if (d == 0 && heuteErledigt) d = 7;
++      if (d < abstand) {
++        abstand = d;
++        best = i;
++      }
++    }
++    return best;
++  }
++}
++
++class TrainingsSatz {
++  double kg;
++  int wdh;
++  final DateTime zeit;
++  TrainingsSatz(this.kg, this.wdh, this.zeit);
++
++  static TrainingsSatz? fromJson(dynamic j) {
++    if (j is! Map) return null;
++    final z = _zeit(j['zeit']);
++    if (z == null) return null;
++    return TrainingsSatz(_komma(j['gewicht_kg'], 0), _ganz(j['wdh'], 0), z);
++  }
++
++  Map<String, dynamic> toJson() =>
++      {'gewicht_kg': kg, 'wdh': wdh, 'zeit': zeitIso(zeit)};
++}
++
++/// Ein durchgeführtes (oder laufendes) Training. Trägt den Plan des Tages als
++/// Abschrift bei sich, damit eine Planänderung ein laufendes Training nicht
++/// verändert.
++class Training {
++  final String id;
++  final DateTime start;
++  final TrainingsTag tag;
++  final DateTime? planStand;
++  final String? workoutId;
++  final bool eigeneAufzeichnung; // Pulsaufzeichnung von hier aus gestartet
++  DateTime? ende;
++  String notiz;
++  final Map<String, List<TrainingsSatz>> saetze;
++  final Map<String, double> gewicht; // aktuell eingestelltes Gewicht je Übung
++
++  Training({
++    required this.id,
++    required this.start,
++    required this.tag,
++    this.planStand,
++    this.workoutId,
++    this.eigeneAufzeichnung = false,
++    this.ende,
++    this.notiz = '',
++    Map<String, List<TrainingsSatz>>? saetze,
++    Map<String, double>? gewicht,
++  })  : saetze = saetze ?? {},
++        gewicht = gewicht ?? {};
++
++  static String neueId(DateTime d) =>
++      '${datumIso(d)}_${_zwei(d.hour)}${_zwei(d.minute)}${_zwei(d.second)}';
++
++  List<TrainingsSatz> saetzeVon(String uebungId) =>
++      saetze[uebungId] ?? const <TrainingsSatz>[];
++
++  int get anzahlSaetze => saetze.values.fold(0, (s, l) => s + l.length);
++
++  int get fehlendeSaetze => tag.uebungen.fold(0, (s, u) {
++        final f = u.saetze - saetzeVon(u.id).length;
++        return s + (f > 0 ? f : 0);
++      });
++
++  DateTime? get letzterSatz {
++    DateTime? z;
++    for (final l in saetze.values) {
++      for (final s in l) {
++        if (z == null || s.zeit.isAfter(z)) z = s.zeit;
++      }
++    }
++    return z;
++  }
++
++  /// Übungen mit Sätzen in der Reihenfolge, in der sie begonnen wurden.
++  List<UebungPlan> get ausgefuehrt {
++    final l = [
++      for (final u in tag.uebungen)
++        if (saetzeVon(u.id).isNotEmpty) u
++    ];
++    DateTime erster(UebungPlan u) => saetzeVon(u.id)
++        .map((s) => s.zeit)
++        .reduce((a, b) => a.isBefore(b) ? a : b);
++    l.sort((a, b) => erster(a).compareTo(erster(b)));
++    return l;
++  }
++
++  /// Nächste Übung mit offenen Sätzen, ab der Übung nach [nach] gesucht.
++  String? naechsteOffene([String? nach]) {
++    final u = tag.uebungen;
++    final i0 = nach == null ? 0 : u.indexWhere((x) => x.id == nach) + 1;
++    for (var k = 0; k < u.length; k++) {
++      final x = u[(i0 + k) % u.length];
++      if (saetzeVon(x.id).length < x.saetze) return x.id;
++    }
++    return null;
++  }
++
++  static Training fromJson(dynamic j) {
++    if (j is! Map) throw const FormatException('Training ist kein Objekt');
++    final start = _zeit(j['start']);
++    final tag = j['tag_plan'];
++    if (start == null || tag is! Map) {
++      throw const FormatException('Training unvollständig');
++    }
++    final s = <String, List<TrainingsSatz>>{};
++    final js = j['saetze'];
++    if (js is Map) {
++      js.forEach((k, v) {
++        if (v is! List) return;
++        s['$k'] = [
++          for (final x in v)
++            if (TrainingsSatz.fromJson(x) case final TrainingsSatz satz) satz
++        ];
++      });
++    }
++    final g = <String, double>{};
++    final jg = j['gewicht'];
++    if (jg is Map) {
++      jg.forEach((k, v) {
++        if (v is num) g['$k'] = v.toDouble();
++      });
++    }
++    return Training(
++      id: _text(j['id']).isEmpty ? neueId(start) : _text(j['id']),
++      start: start,
++      tag: TrainingsTag.fromJson(tag),
++      planStand: _zeit(j['plan_stand']),
++      workoutId: j['workout_id'] as String?,
++      eigeneAufzeichnung: j['eigene_aufzeichnung'] == true,
++      ende: _zeit(j['ende']),
++      notiz: _text(j['notiz']),
++      saetze: s,
++      gewicht: g,
++    );
++  }
++
++  /// Vollständiger Stand für das Handy (Fortsetzen, Korrigieren).
++  Map<String, dynamic> toJson() => {
++        'format': 1,
++        'id': id,
++        'start': zeitIso(start),
++        if (ende != null) 'ende': zeitIso(ende!),
++        if (planStand != null) 'plan_stand': zeitIso(planStand!),
++        if (workoutId != null) 'workout_id': workoutId,
++        'eigene_aufzeichnung': eigeneAufzeichnung,
++        'notiz': notiz,
++        'tag_plan': tag.toJson(),
++        'gewicht': gewicht,
++        'saetze': {
++          for (final e in saetze.entries)
++            e.key: [for (final s in e.value) s.toJson()]
++        },
++      };
++
++  /// Ergebnisdatei für die Auswertung.
++  Map<String, dynamic> ergebnis(DateTime geschrieben) {
++    final dran = ausgefuehrt;
++    return {
++      'format': 1,
++      'art': 'cm-training-ergebnis',
++      'id': id,
++      'datum': datumIso(start),
++      'tag': tag.id,
++      'tag_name': tag.name,
++      'start': zeitIso(start),
++      if (ende != null) 'ende': zeitIso(ende!),
++      'geschrieben': zeitIso(geschrieben),
++      if (planStand != null) 'plan_stand': zeitIso(planStand!),
++      if (workoutId != null) 'workout_id': workoutId,
++      'notiz': notiz,
++      'uebungen': [
++        for (var i = 0; i < dran.length; i++)
++          {
++            'reihenfolge': i + 1,
++            'id': dran[i].id,
++            'name': dran[i].name,
++            'plan_saetze': dran[i].saetze,
++            'plan_wdh_min': dran[i].wdhMin,
++            'plan_wdh_max': dran[i].wdhMax,
++            'plan_gewicht_kg': dran[i].gewichtKg,
++            'koerpergewicht': dran[i].koerpergewicht,
++            'hanteln': dran[i].hanteln,
++            'wdh_zusatz': dran[i].wdhZusatz,
++            'gewicht_zusatz': dran[i].gewichtZusatz,
++            'saetze': [
++              for (var k = 0; k < saetzeVon(dran[i].id).length; k++)
++                {'nr': k + 1, ...saetzeVon(dran[i].id)[k].toJson()}
++            ],
++          }
++      ],
++      'ausgelassen': [
++        for (final u in tag.uebungen)
++          if (saetzeVon(u.id).isEmpty) u.id
++      ],
++    };
++  }
++
++  String get dateiname => 'cm-training-ergebnis-$id.json';
++}
+diff --git a/lib/training/training_service.dart b/lib/training/training_service.dart
+new file mode 100644
+--- /dev/null
++++ b/lib/training/training_service.dart
+@@ -0,0 +1,423 @@
++// CM Health v2.5.0 — Trainingsplan laden, Training protokollieren, Ergebnis
++// zurückgeben.
++//
++// Austausch über denselben Drive-Ordner wie die Sicherung (BackupBridge.kt):
++//  * cm-training-plan.json            Plan, wird nur gelesen
++//  * Dateien unter "medien" im Plan   3D-Seite und Video, einmal geladen
++//  * cm-training-ergebnis-<id>.json   je Training eine Datei, wird geschrieben
++//
++// Jeder Satz wird sofort auf dem Handy gespeichert. Ohne Netz bleibt das
++// Ergebnis vorgemerkt und wird später nachgereicht.
++
++import 'dart:async';
++import 'dart:convert';
++import 'dart:io';
++
++import 'package:flutter/foundation.dart';
++import 'package:path_provider/path_provider.dart';
++
++import '../backup/drive_backup.dart';
++import '../state/prefs.dart';
++import 'training_model.dart';
++
++class TrainingService extends ChangeNotifier {
++  static const planDatei = 'cm-training-plan.json';
++  static const _kOffen = 'cm_training_offen';
++  static const _kMedien = 'cm_training_medien_';
++  static const Duration takt = Duration(minutes: 15);
++  static const Duration planAlle = Duration(hours: 3);
++  static const Duration vergessenNach = Duration(hours: 4);
++
++  final void Function(String) _log;
++
++  /// Beendet die Pulsaufzeichnung eines vergessenen Trainings.
++  final Future<void> Function(Training t)? aufVergessen;
++
++  TrainingService({required void Function(String) log, this.aufVergessen})
++      : _log = log;
++
++  Directory? _dir;
++  Timer? _timer;
++  bool _weg = false;
++  bool _abgleich = false;
++  DateTime? _planGeprueft;
++  Future<void> _schreiben = Future<void>.value();
++
++  TrainingsPlan? _plan;
++  Training? _laufend;
++  final List<Training> _verlauf = []; // neueste zuerst
++  String _meldung = '';
++
++  TrainingsPlan? get plan => _plan;
++  Training? get laufend => _laufend;
++  List<Training> get verlauf => List.unmodifiable(_verlauf);
++  bool get abgleichLaeuft => _abgleich;
++  String get meldung => _meldung;
++
++  Set<String> get offen {
++    final s = Prefs.getString(_kOffen, '');
++    return s.isEmpty ? <String>{} : s.split(',').toSet();
++  }
++
++  void _setOffen(String id, bool an) {
++    final o = offen;
++    if (an ? o.add(id) : o.remove(id)) {
++      Prefs.setString(_kOffen, (o.toList()..sort()).join(','));
++    }
++  }
++
++  void _melden() {
++    if (!_weg) notifyListeners();
++  }
++
++  // ── Lebenszyklus ──────────────────────────────────────────────────────────
++
++  Future<void> init() async {
++    try {
++      final docs = await getApplicationDocumentsDirectory();
++      final d = Directory('${docs.path}/cm_training');
++      await Directory('${d.path}/verlauf').create(recursive: true);
++      await Directory('${d.path}/medien').create(recursive: true);
++      _dir = d;
++      final p = File('${d.path}/plan.json');
++      if (await p.exists()) {
++        try {
++          _plan = TrainingsPlan.fromJson(jsonDecode(await p.readAsString()));
++        } catch (e) {
++          _log('[TRAINING] Gespeicherter Plan unlesbar: $e');
++        }
++      }
++      final files = [
++        await for (final f in Directory('${d.path}/verlauf').list())
++          if (f is File && f.path.endsWith('.json')) f
++      ];
++      for (final f in files) {
++        try {
++          _verlauf.add(Training.fromJson(jsonDecode(await f.readAsString())));
++        } catch (e) {
++          _log('[TRAINING] ${f.path} unlesbar: $e');
++        }
++      }
++      _sortieren();
++      final l = File('${d.path}/laufend.json');
++      if (_laufend == null && await l.exists()) {
++        try {
++          _laufend = Training.fromJson(jsonDecode(await l.readAsString()));
++        } catch (e) {
++          _log('[TRAINING] Laufendes Training unlesbar: $e');
++        }
++      }
++    } catch (e) {
++      _log('[TRAINING] init: $e');
++    }
++    if (_weg) return;
++    _log('[TRAINING] init: Plan=${_plan?.stand ?? '-'} '
++        'Verlauf=${_verlauf.length} offen=${offen.length} '
++        'laufend=${_laufend?.id ?? '-'}');
++    _melden();
++    _timer?.cancel();
++    _timer = Timer.periodic(takt, (_) => unawaited(_tick()));
++    Timer(const Duration(seconds: 20), () => unawaited(_tick()));
++  }
++
++  @override
++  void dispose() {
++    _weg = true;
++    _timer?.cancel();
++    super.dispose();
++  }
++
++  void _sortieren() => _verlauf.sort((a, b) => b.start.compareTo(a.start));
++
++  Future<void> _tick() async {
++    if (_weg) return;
++    await _vergessenesBeenden();
++    final p = _planGeprueft;
++    final faellig = p == null || DateTime.now().difference(p) > planAlle;
++    if (offen.isNotEmpty || faellig) await abgleichen();
++  }
++
++  Future<void> _vergessenesBeenden() async {
++    final t = _laufend;
++    if (t == null) return;
++    final z = t.letzterSatz ?? t.start;
++    if (DateTime.now().difference(z) < vergessenNach) return;
++    _log('[TRAINING] ${t.id} seit $z ohne Satz, wird abgeschlossen');
++    t.ende = z;
++    if (t.anzahlSaetze == 0) {
++      verwerfen();
++    } else {
++      beenden();
++    }
++    try {
++      await aufVergessen?.call(t);
++    } catch (e) {
++      _log('[TRAINING] Aufzeichnung beenden: $e');
++    }
++  }
++
++  // ── Training ──────────────────────────────────────────────────────────────
++
++  Training starten(TrainingsTag tag,
++      {String? workoutId, bool eigeneAufzeichnung = false}) {
++    final vorhanden = _laufend;
++    if (vorhanden != null) return vorhanden;
++    final jetzt = DateTime.now();
++    final t = Training(
++      id: Training.neueId(jetzt),
++      start: jetzt,
++      tag: tag,
++      planStand: _plan?.stand,
++      workoutId: workoutId,
++      eigeneAufzeichnung: eigeneAufzeichnung,
++      gewicht: {for (final u in tag.uebungen) u.id: vorgabe(u)},
++    );
++    _laufend = t;
++    _log('[TRAINING] ${t.id} gestartet: ${tag.name}');
++    _sichern(t);
++    return t;
++  }
++
++  /// Letzte Werte einer Übung: vom Handy oder aus dem Plan, je nachdem was
++  /// neuer ist. [ausser] blendet das gerade bearbeitete Training aus.
++  LetztesMal? letztesMal(UebungPlan u, {Training? ausser}) {
++    for (final t in _verlauf) {
++      if (ausser != null && !t.start.isBefore(ausser.start)) continue;
++      final s = t.saetzeVon(u.id);
++      if (s.isEmpty) continue;
++      final p = u.letztes;
++      if (p != null && datumIso(p.datum).compareTo(datumIso(t.start)) > 0) {
++        return p;
++      }
++      return LetztesMal(t.start, s.last.kg, [for (final x in s) x.wdh]);
++    }
++    return u.letztes;
++  }
++
++  /// Startgewicht: der Plan gilt. Wurde seit dem Planstand schon trainiert und
++  /// noch nicht ausgewertet, bleibt es beim zuletzt benutzten Gewicht.
++  double vorgabe(UebungPlan u) {
++    final stand = _plan?.stand;
++    for (final t in _verlauf) {
++      final s = t.saetzeVon(u.id);
++      if (s.isEmpty) continue;
++      if (stand == null || (t.ende ?? t.start).isAfter(stand)) return s.last.kg;
++      break;
++    }
++    return u.gewichtKg;
++  }
++
++  void setGewicht(Training t, UebungPlan u, double kg) {
++    t.gewicht[u.id] = u.koerpergewicht ? kg : (kg < 0 ? 0.0 : kg);
++    _sichern(t);
++  }
++
++  double gewichtVon(Training t, UebungPlan u) =>
++      t.gewicht[u.id] ?? u.gewichtKg;
++
++  void satzEintragen(Training t, UebungPlan u, int wdh) {
++    (t.saetze[u.id] ??= [])
++        .add(TrainingsSatz(gewichtVon(t, u), wdh, DateTime.now()));
++    _sichern(t);
++  }
++
++  void satzAendern(Training t, UebungPlan u, int i, double kg, int wdh) {
++    final l = t.saetze[u.id];
++    if (l == null || i < 0 || i >= l.length) return;
++    l[i]
++      ..kg = kg
++      ..wdh = wdh;
++    _sichern(t);
++  }
++
++  void satzLoeschen(Training t, UebungPlan u, int i) {
++    final l = t.saetze[u.id];
++    if (l == null || i < 0 || i >= l.length) return;
++    l.removeAt(i);
++    _sichern(t);
++  }
++
++  void setNotiz(Training t, String text) {
++    t.notiz = text;
++    _sichern(t);
++  }
++
++  /// Schließt das laufende Training ab und merkt das Ergebnis für Drive vor.
++  void beenden() {
++    final t = _laufend;
++    if (t == null) return;
++    t.ende ??= DateTime.now();
++    _laufend = null;
++    _verlauf.add(t);
++    _sortieren();
++    _sichern(t);
++    _loescheLaufend();
++    _log('[TRAINING] ${t.id} beendet: ${t.anzahlSaetze} Sätze');
++    unawaited(abgleichen());
++  }
++
++  void verwerfen() {
++    if (_laufend == null) return;
++    _log('[TRAINING] ${_laufend!.id} verworfen');
++    _laufend = null;
++    _loescheLaufend();
++    _melden();
++  }
++
++  // ── Speichern (nacheinander, erst Nebendatei, dann umbenennen) ────────────
++
++  void _sichern(Training t) {
++    final laeuft = identical(t, _laufend);
++    if (!laeuft) _setOffen(t.id, true);
++    final text = jsonEncode(t.toJson());
++    _kette((d) async {
++      final ziel = laeuft ? '${d.path}/laufend.json' : _verlaufPfad(d, t.id);
++      await _atomar(ziel, text);
++    });
++    _melden();
++  }
++
++  void _loescheLaufend() => _kette((d) async {
++        final f = File('${d.path}/laufend.json');
++        if (await f.exists()) await f.delete();
++      });
++
++  void _kette(Future<void> Function(Directory d) arbeit) {
++    _schreiben = _schreiben.then((_) async {
++      final d = _dir;
++      if (d == null) return;
++      try {
++        await arbeit(d);
++      } catch (e) {
++        _log('[TRAINING] Speichern: $e');
++        _meldung = 'Speichern auf dem Handy fehlgeschlagen: $e';
++        _melden();
++      }
++    });
++  }
++
++  static String _verlaufPfad(Directory d, String id) =>
++      '${d.path}/verlauf/$id.json';
++
++  static Future<void> _atomar(String pfad, String text) async {
++    final tmp = File('$pfad.tmp');
++    await tmp.writeAsString(text, flush: true);
++    await tmp.rename(pfad);
++  }
++
++  // ── Abgleich mit Drive ────────────────────────────────────────────────────
++
++  Future<void> abgleichen() async {
++    final d = _dir;
++    if (_abgleich || d == null || _weg) return;
++    _abgleich = true;
++    _melden();
++    try {
++      if (await DriveBackupNative.folderInfo() == null) {
++        _meldung = 'Kein Drive-Ordner gewählt (Profil → Sicherung nach Drive).';
++        return;
++      }
++      await _schreiben;
++      await _ergebnisseSenden(d);
++      await _planHolen(d);
++      _meldung = '';
++    } on FormatException catch (e) {
++      _meldung = 'Der Plan in Drive ist fehlerhaft: ${e.message}. '
++          'Der bisherige Plan gilt weiter.';
++      _log('[TRAINING] Plan fehlerhaft: $e');
++    } catch (e) {
++      _meldung = 'Drive gerade nicht erreichbar, wird später nachgeholt.';
++      _log('[TRAINING] Abgleich: $e');
++    } finally {
++      _abgleich = false;
++      _melden();
++    }
++  }
++
++  Future<void> _ergebnisseSenden(Directory d) async {
++    for (final id in offen.toList()..sort()) {
++      final i = _verlauf.indexWhere((t) => t.id == id);
++      if (i < 0) {
++        _setOffen(id, false);
++        continue;
++      }
++      final t = _verlauf[i];
++      final vorher = jsonEncode(t.toJson());
++      final text = const JsonEncoder.withIndent('  ')
++          .convert(t.ergebnis(DateTime.now()));
++      final tmp = File('${d.path}/senden.json');
++      await tmp.writeAsString(text, flush: true);
++      final soll = await tmp.length();
++      final n = await DriveBackupNative.writeFile(
++          t.dateiname, 'application/json', tmp.path);
++      if (n != soll) throw StateError('${t.dateiname}: $n von $soll Bytes');
++      // Während des Sendens korrigiert? Dann bleibt es vorgemerkt.
++      if (jsonEncode(t.toJson()) == vorher) _setOffen(id, false);
++      _log('[TRAINING] ${t.dateiname} nach Drive geschrieben');
++    }
++  }
++
++  Future<void> _planHolen(Directory d) async {
++    final dateien = {
++      for (final f in await DriveBackupNative.listFiles()) f.name: f
++    };
++    _planGeprueft = DateTime.now();
++    if (!dateien.containsKey(planDatei)) {
++      if (_plan == null) {
++        throw const FormatException('$planDatei fehlt im Ordner');
++      }
++      return;
++    }
++    // Immer lesen: die Datei ist klein, und der Zeitstempel von Drive kann dem
++    // Inhalt vorauslaufen.
++    final tmp = File('${d.path}/plan.neu');
++    await DriveBackupNative.readFile(planDatei, tmp.path);
++    final text = await tmp.readAsString();
++    final p = TrainingsPlan.fromJson(jsonDecode(text));
++    await _atomar('${d.path}/plan.json', text);
++    if (p.stand != _plan?.stand) _log('[TRAINING] Neuer Plan: ${p.stand}');
++    _plan = p;
++    _melden();
++    for (final name in [p.animationDatei, p.videoDatei]) {
++      final f = dateien[name];
++      if (name.isEmpty || name.contains('/') || f == null) continue;
++      final marke = '${f.size}/${f.modifiedMs}';
++      final ziel = File('${d.path}/medien/$name');
++      if (await ziel.exists() && Prefs.getString('$_kMedien$name', '') == marke) {
++        continue;
++      }
++      final neu = File('${ziel.path}.neu');
++      final n = await DriveBackupNative.readFile(name, neu.path);
++      if (n == 0 || (f.size > 0 && n != f.size)) {
++        throw StateError('$name: $n von ${f.size} Bytes');
++      }
++      await neu.rename(ziel.path);
++      Prefs.setString('$_kMedien$name', marke);
++      _log('[TRAINING] $name geladen ($n Bytes)');
++    }
++  }
++
++  /// Pfad der geladenen 3D-Seite bzw. des Videos oder null.
++  String? get animationPfad => _medium(_plan?.animationDatei);
++  String? get videoPfad => _medium(_plan?.videoDatei);
++
++  String? _medium(String? name) {
++    final d = _dir;
++    if (d == null || name == null || name.isEmpty) return null;
++    final f = File('${d.path}/medien/$name');
++    return f.existsSync() ? f.path : null;
++  }
++
++  String diagnoseText() {
++    final b = StringBuffer()
++      ..writeln('Plan-Stand: ${_plan?.stand ?? 'kein Plan'}')
++      ..writeln('zuletzt geprüft: ${_planGeprueft ?? '-'}')
++      ..writeln('3D geladen: ${animationPfad != null} · '
++          'Video geladen: ${videoPfad != null}')
++      ..writeln('laufendes Training: ${_laufend?.id ?? '-'}')
++      ..writeln('Trainings auf dem Handy: ${_verlauf.length}')
++      ..writeln('wartet auf Drive: ${offen.isEmpty ? '-' : offen.join(', ')}');
++    if (_meldung.isNotEmpty) b.writeln('Meldung: $_meldung');
++    return b.toString();
++  }
++}
+diff --git a/lib/ui/profile/diagnose_export.dart b/lib/ui/profile/diagnose_export.dart
+--- a/lib/ui/profile/diagnose_export.dart
++++ b/lib/ui/profile/diagnose_export.dart
+@@ -131,6 +131,15 @@
+   }
+   buf.writeln('');
+ 
++  // ── CM Health v2.5.0: Trainingsplan ──
++  buf.writeln('── Trainingsplan (v2.5.0) ──');
++  try {
++    buf.write(app.training.diagnoseText());
++  } catch (e) {
++    buf.writeln('Trainings-Status-Fehler: $e');
++  }
++  buf.writeln('');
++
+   // ── Sync / Datenbank ──
+   buf.writeln('── Daten ──');
+   buf.writeln('Health-Connect-Sync aktiv: ${app.healthSyncEnabled}');
+diff --git a/lib/ui/training/training_media.dart b/lib/ui/training/training_media.dart
+new file mode 100644
+--- /dev/null
++++ b/lib/ui/training/training_media.dart
+@@ -0,0 +1,161 @@
++// CM Health v2.5.0 — 3D-Animation und Übungsvideo. Beide Dateien liegen nach
++// dem ersten Laden auf dem Handy (TrainingService).
++
++import 'dart:io';
++
++import 'package:flutter/material.dart';
++import 'package:video_player/video_player.dart';
++import 'package:webview_flutter/webview_flutter.dart';
++
++import '../design/design.dart';
++
++class AnimationScreen extends StatefulWidget {
++  final String pfad;
++  final String kennung;
++  final String titel;
++  const AnimationScreen({
++    super.key,
++    required this.pfad,
++    required this.kennung,
++    required this.titel,
++  });
++
++  @override
++  State<AnimationScreen> createState() => _AnimationScreenState();
++}
++
++class _AnimationScreenState extends State<AnimationScreen> {
++  late final WebViewController _web;
++
++  @override
++  void initState() {
++    super.initState();
++    final k = widget.kennung.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '');
++    _web = WebViewController()
++      ..setJavaScriptMode(JavaScriptMode.unrestricted)
++      ..setBackgroundColor(const Color(0xFF1557D6))
++      ..setNavigationDelegate(
++        NavigationDelegate(
++          // Nur die geladene Datei, keine fremden Seiten.
++          onNavigationRequest: (r) => r.url.startsWith('file:')
++              ? NavigationDecision.navigate
++              : NavigationDecision.prevent,
++          onPageFinished: (_) {
++            if (k.isNotEmpty) _web.runJavaScript("location.hash='#$k'");
++          },
++        ),
++      )
++      ..loadFile(widget.pfad);
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    return AppScaffold(
++      title: widget.titel,
++      largeTitle: false,
++      body: SafeArea(top: false, child: WebViewWidget(controller: _web)),
++    );
++  }
++}
++
++class TrainingVideoScreen extends StatefulWidget {
++  final String pfad;
++  const TrainingVideoScreen({super.key, required this.pfad});
++
++  @override
++  State<TrainingVideoScreen> createState() => _TrainingVideoScreenState();
++}
++
++class _TrainingVideoScreenState extends State<TrainingVideoScreen> {
++  late final VideoPlayerController _v;
++  bool _ton = false;
++  String? _fehler;
++
++  @override
++  void initState() {
++    super.initState();
++    // Startet stumm und mischt sich, damit die eigene Musik weiterläuft.
++    _v = VideoPlayerController.file(
++      File(widget.pfad),
++      videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
++    );
++    _start();
++  }
++
++  Future<void> _start() async {
++    try {
++      await _v.initialize();
++      await _v.setLooping(true);
++      await _v.setVolume(0);
++      if (!mounted) return;
++      await _v.play();
++      if (mounted) setState(() {});
++    } catch (e) {
++      if (mounted) setState(() => _fehler = '$e');
++    }
++  }
++
++  @override
++  void dispose() {
++    _v.dispose();
++    super.dispose();
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final bereit = _v.value.isInitialized;
++    return AppScaffold(
++      title: 'Übungsvideo',
++      largeTitle: false,
++      body: SafeArea(
++        top: false,
++        child: Column(
++          children: [
++            Expanded(
++              child: Center(
++                child: _fehler != null
++                    ? Padding(
++                        padding: const EdgeInsets.all(Sp.screen),
++                        child: Text('Das Video lässt sich nicht abspielen: '
++                            '$_fehler', style: AppText.body),
++                      )
++                    : bereit
++                        ? GestureDetector(
++                            onTap: () => setState(() {
++                              _v.value.isPlaying ? _v.pause() : _v.play();
++                            }),
++                            child: AspectRatio(
++                              aspectRatio: _v.value.aspectRatio,
++                              child: VideoPlayer(_v),
++                            ),
++                          )
++                        : const CircularProgressIndicator(),
++              ),
++            ),
++            if (bereit)
++              Padding(
++                padding: const EdgeInsets.all(Sp.x4),
++                child: Row(
++                  mainAxisAlignment: MainAxisAlignment.center,
++                  children: [
++                    Text('Antippen: Pause', style: AppText.captionMuted),
++                    const SizedBox(width: Sp.x4),
++                    TextButton.icon(
++                      onPressed: () {
++                        setState(() => _ton = !_ton);
++                        _v.setVolume(_ton ? 1 : 0);
++                      },
++                      icon: Icon(_ton
++                          ? Icons.volume_up_rounded
++                          : Icons.volume_off_rounded),
++                      label: Text(_ton ? 'Ton aus' : 'Ton an'),
++                    ),
++                  ],
++                ),
++              ),
++          ],
++        ),
++      ),
++    );
++  }
++}
+diff --git a/lib/ui/training/training_screens.dart b/lib/ui/training/training_screens.dart
+new file mode 100644
+--- /dev/null
++++ b/lib/ui/training/training_screens.dart
+@@ -0,0 +1,885 @@
++// CM Health v2.5.0 — Trainingsplan in der App: Karte im Workouts-Bereich,
++// Planansicht und Trainingsansicht. Ein Satz = ein Tipp auf die geschafften
++// Wiederholungen; Gewicht ist vorausgefüllt. Logik: lib/training/.
++
++import 'dart:async';
++
++import 'package:flutter/material.dart';
++import 'package:flutter/services.dart';
++import 'package:provider/provider.dart';
++
++import '../../state/app_state.dart';
++import '../../theme/theme_switcher.dart';
++import '../../training/training_model.dart';
++import '../../training/training_service.dart';
++import '../activity/live_session_screen.dart';
++import '../design/design.dart';
++import 'training_media.dart';
++
++// ── Karte im Workouts-Bereich ───────────────────────────────────────────────
++
++class TrainingPlanCard extends StatelessWidget {
++  /// Nach der Rückkehr aus dem Trainingsteil (Liste neu laden).
++  final VoidCallback? onZurueck;
++  const TrainingPlanCard({super.key, this.onZurueck});
++
++  @override
++  Widget build(BuildContext context) {
++    final s = context.read<AppState>().training;
++    return ListenableBuilder(
++      listenable: s,
++      builder: (context, _) {
++        final t = s.laufend;
++        final plan = s.plan;
++        String titel;
++        String zeile;
++        if (t != null) {
++          titel = 'Training läuft: ${t.tag.name}';
++          zeile = '${t.anzahlSaetze} von ${t.tag.saetzeGesamt} Sätzen · '
++              'antippen zum Fortsetzen';
++        } else if (plan == null) {
++          titel = 'Trainingsplan';
++          zeile = 'Noch kein Plan geladen. Antippen zum Laden.';
++        } else {
++          final tag = plan.tage[_vorschlag(s, plan)];
++          final heute = tag.wochentag == DateTime.now().weekday &&
++              !_heuteErledigt(s, tag);
++          titel = '${heute ? 'Heute' : 'Nächstes Training'}: ${tag.name}';
++          zeile = tag.uebungen.map((u) => u.name).join(', ');
++        }
++        return SurfaceCard(
++          padding: const EdgeInsets.all(Sp.x4),
++          color: t != null ? AppColors.accentSoft : null,
++          onTap: () async {
++            await Navigator.of(context).push(
++              themedRoute(
++                (_) => t != null
++                    ? TrainingRunScreen(training: t)
++                    : const TrainingPlanScreen(),
++                name: t != null ? 'TrainingRunScreen' : 'TrainingPlanScreen',
++              ),
++            );
++            onZurueck?.call();
++          },
++          child: Row(
++            children: [
++              AppIcon(OsIcon.strength, size: 26),
++              const SizedBox(width: Sp.x3),
++              Expanded(
++                child: Column(
++                  crossAxisAlignment: CrossAxisAlignment.start,
++                  children: [
++                    Text(titel, style: AppText.title),
++                    const SizedBox(height: 2),
++                    Text(
++                      zeile,
++                      maxLines: 2,
++                      overflow: TextOverflow.ellipsis,
++                      style: AppText.captionMuted,
++                    ),
++                  ],
++                ),
++              ),
++              Icon(Icons.chevron_right_rounded, color: AppColors.inkMuted),
++            ],
++          ),
++        );
++      },
++    );
++  }
++}
++
++bool _heuteErledigt(TrainingService s, TrainingsTag tag) {
++  final heute = datumIso(DateTime.now());
++  return s.verlauf
++      .any((t) => t.tag.id == tag.id && datumIso(t.start) == heute);
++}
++
++int _vorschlag(TrainingService s, TrainingsPlan p) {
++  final jetzt = DateTime.now();
++  final i = p.vorschlag(jetzt);
++  final t = p.tage[i];
++  return t.wochentag == jetzt.weekday && _heuteErledigt(s, t)
++      ? p.vorschlag(jetzt, heuteErledigt: true)
++      : i;
++}
++
++String _wdhListe(List<int> w) => w.join('-');
++
++String _letztesText(UebungPlan u, LetztesMal? l) => l == null
++    ? 'Letztes Mal: noch keine Werte'
++    : 'Letztes Mal (${datumKurz(l.datum)}): ${u.gewichtText(l.kg)}, '
++        '${_wdhListe(l.wdh)}';
++
++/// Knöpfe für 3D-Animation und Video, soweit vorhanden.
++class _MedienKnoepfe extends StatelessWidget {
++  final UebungPlan u;
++  const _MedienKnoepfe({required this.u});
++
++  @override
++  Widget build(BuildContext context) {
++    final s = context.read<AppState>().training;
++    if (u.animation.isEmpty && !u.video) return const SizedBox.shrink();
++
++    void fehlt() => ScaffoldMessenger.of(context).showSnackBar(
++          const SnackBar(
++              content: Text('Noch nicht aus Drive geladen. Bitte mit Internet '
++                  'den Plan neu laden.')),
++        );
++
++    return Wrap(
++      spacing: Sp.x2,
++      children: [
++        if (u.animation.isNotEmpty)
++          TextButton.icon(
++            onPressed: () {
++              final p = s.animationPfad;
++              if (p == null) return fehlt();
++              Navigator.of(context).push(themedRoute(
++                (_) => AnimationScreen(
++                    pfad: p, kennung: u.animation, titel: u.name),
++                name: 'AnimationScreen',
++              ));
++            },
++            icon: const Icon(Icons.view_in_ar_rounded, size: 20),
++            label: const Text('3D ansehen'),
++          ),
++        if (u.video)
++          TextButton.icon(
++            onPressed: () {
++              final p = s.videoPfad;
++              if (p == null) return fehlt();
++              Navigator.of(context).push(themedRoute(
++                (_) => TrainingVideoScreen(pfad: p),
++                name: 'TrainingVideoScreen',
++              ));
++            },
++            icon: const Icon(Icons.play_circle_outline_rounded, size: 20),
++            label: const Text('Video'),
++          ),
++      ],
++    );
++  }
++}
++
++// ── Planansicht ─────────────────────────────────────────────────────────────
++
++class TrainingPlanScreen extends StatefulWidget {
++  const TrainingPlanScreen({super.key});
++  @override
++  State<TrainingPlanScreen> createState() => _TrainingPlanScreenState();
++}
++
++class _TrainingPlanScreenState extends State<TrainingPlanScreen> {
++  int? _tag; // null = Vorschlag
++  bool _startet = false;
++
++  @override
++  void initState() {
++    super.initState();
++    final s = context.read<AppState>().training;
++    WidgetsBinding.instance
++        .addPostFrameCallback((_) => unawaited(s.abgleichen()));
++  }
++
++  Future<void> _oeffnen(Training t, {bool korrektur = false}) =>
++      Navigator.of(context).push(themedRoute(
++        (_) => TrainingRunScreen(training: t, korrektur: korrektur),
++        name: 'TrainingRunScreen',
++      ));
++
++  Future<void> _start(TrainingsTag tag) async {
++    if (_startet) return;
++    setState(() => _startet = true);
++    final app = context.read<AppState>();
++    // Läuft schon eine Aufzeichnung, wird sie mitbenutzt. Klappt die
++    // Pulsaufzeichnung nicht, startet das Training trotzdem.
++    var id = app.activeWorkout?.workoutId;
++    var eigene = false;
++    if (app.activeWorkout == null) {
++      try {
++        final w = await app.repo?.startWorkout('strength');
++        id = w?['workout_id'] as String?;
++        if (id != null) {
++          app.startWorkout(workoutId: id, type: 'strength');
++          eigene = true;
++        }
++      } catch (_) {}
++    }
++    final t = app.training
++        .starten(tag, workoutId: id, eigeneAufzeichnung: eigene);
++    if (!mounted) return;
++    setState(() => _startet = false);
++    await _oeffnen(t);
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final s = context.read<AppState>().training;
++    return ListenableBuilder(
++      listenable: s,
++      builder: (context, _) {
++        final plan = s.plan;
++        final laufend = s.laufend;
++        final i = plan == null
++            ? 0
++            : (_tag ?? _vorschlag(s, plan)).clamp(0, plan.tage.length - 1).toInt();
++        final tag = plan?.tage[i];
++        return AppScaffold(
++          title: 'Trainingsplan',
++          header: plan == null
++              ? null
++              : SegmentedControl(
++                  options: [
++                    for (final t in plan.tage)
++                      t.name.length > 2 ? t.name.substring(0, 2) : t.name
++                  ],
++                  index: i,
++                  expanded: true,
++                  onChanged: (v) => setState(() => _tag = v),
++                ),
++          body: ListView(
++            padding: EdgeInsets.fromLTRB(
++                Sp.screen, Sp.x3, Sp.screen, dsBottomGutter(context)),
++            children: [
++              if (tag == null)
++                Text(
++                  s.abgleichLaeuft
++                      ? 'Der Plan wird aus Drive geladen …'
++                      : 'Noch kein Plan auf dem Handy.',
++                  style: AppText.body,
++                )
++              else ...[
++                Text('${tag.name} · ${tag.saetzeGesamt} Sätze',
++                    style: AppText.title),
++                const SizedBox(height: Sp.x3),
++                if (laufend != null)
++                  _BreiterKnopf(
++                    text: 'Laufendes Training fortsetzen',
++                    onTap: () => _oeffnen(laufend),
++                  )
++                else
++                  _BreiterKnopf(
++                    text: 'Training starten',
++                    onTap: _startet ? null : () => _start(tag),
++                  ),
++                const SizedBox(height: Sp.x4),
++                for (final u in tag.uebungen) ...[
++                  SurfaceCard(
++                    padding: const EdgeInsets.all(Sp.x4),
++                    child: Column(
++                      crossAxisAlignment: CrossAxisAlignment.start,
++                      children: [
++                        Text(u.name, style: AppText.title),
++                        const SizedBox(height: 2),
++                        Text(
++                          '${u.saetze} × ${u.wdhText} · '
++                          '${u.gewichtText(s.vorgabe(u))}',
++                          style: AppText.body,
++                        ),
++                        const SizedBox(height: 2),
++                        Text(_letztesText(u, s.letztesMal(u)),
++                            style: AppText.captionMuted),
++                        if (u.hinweis.isNotEmpty)
++                          Text(u.hinweis, style: AppText.captionMuted),
++                        _MedienKnoepfe(u: u),
++                      ],
++                    ),
++                  ),
++                  const SizedBox(height: Sp.x3),
++                ],
++              ],
++              if (s.verlauf.isNotEmpty) ...[
++                const SizedBox(height: Sp.x3),
++                const SectionHeader('Letzte Trainings'),
++                for (final t in s.verlauf.take(10))
++                  Padding(
++                    padding: const EdgeInsets.only(bottom: Sp.x2),
++                    child: SurfaceCard(
++                      padding: const EdgeInsets.all(Sp.x4),
++                      onTap: () => _oeffnen(t, korrektur: true),
++                      child: Row(
++                        children: [
++                          Expanded(
++                            child: Column(
++                              crossAxisAlignment: CrossAxisAlignment.start,
++                              children: [
++                                Text('${t.tag.name}, ${datumKurz(t.start)}',
++                                    style: AppText.body),
++                                Text(
++                                  '${t.anzahlSaetze} Sätze · '
++                                  '${s.offen.contains(t.id) ? 'wartet auf Drive' : 'in Drive gespeichert'}',
++                                  style: AppText.captionMuted,
++                                ),
++                              ],
++                            ),
++                          ),
++                          Text('Korrigieren', style: AppText.captionMuted),
++                        ],
++                      ),
++                    ),
++                  ),
++              ],
++              const SizedBox(height: Sp.x4),
++              if (plan != null)
++                Text(
++                  'Planstand: ${plan.stand == null ? 'unbekannt' : _zeitText(plan.stand!)}'
++                  '${plan.notiz.isEmpty ? '' : '\n${plan.notiz}'}',
++                  style: AppText.captionMuted,
++                ),
++              if (s.meldung.isNotEmpty)
++                Text(s.meldung,
++                    style:
++                        AppText.captionMuted.copyWith(color: AppColors.critical)),
++              Align(
++                alignment: Alignment.centerLeft,
++                child: TextButton.icon(
++                  onPressed: s.abgleichLaeuft
++                      ? null
++                      : () => unawaited(s.abgleichen()),
++                  icon: const Icon(Icons.refresh_rounded, size: 20),
++                  label: Text(
++                      s.abgleichLaeuft ? 'Wird geladen …' : 'Plan neu laden'),
++                ),
++              ),
++            ],
++          ),
++        );
++      },
++    );
++  }
++}
++
++String _zeitText(DateTime d) =>
++    '${datumKurz(d)}${d.year}, ${d.hour}:${d.minute.toString().padLeft(2, '0')} Uhr';
++
++class _BreiterKnopf extends StatelessWidget {
++  final String text;
++  final VoidCallback? onTap;
++  const _BreiterKnopf({required this.text, required this.onTap});
++
++  @override
++  Widget build(BuildContext context) => SizedBox(
++        width: double.infinity,
++        child: FilledButton(
++          onPressed: onTap,
++          style: FilledButton.styleFrom(
++            padding: const EdgeInsets.symmetric(vertical: Sp.x4),
++          ),
++          child: Text(text),
++        ),
++      );
++}
++
++// ── Trainingsansicht ────────────────────────────────────────────────────────
++
++class TrainingRunScreen extends StatefulWidget {
++  final Training training;
++
++  /// true = abgeschlossenes Training nachträglich ändern.
++  final bool korrektur;
++  const TrainingRunScreen(
++      {super.key, required this.training, this.korrektur = false});
++
++  @override
++  State<TrainingRunScreen> createState() => _TrainingRunScreenState();
++}
++
++class _TrainingRunScreenState extends State<TrainingRunScreen> {
++  late final TrainingService _s;
++  late final TextEditingController _notiz;
++  String? _offen; // aufgeklappte Übung
++  DateTime _letzterTipp = DateTime.fromMillisecondsSinceEpoch(0);
++  bool _endet = false;
++
++  Training get _t => widget.training;
++
++  @override
++  void initState() {
++    super.initState();
++    _s = context.read<AppState>().training;
++    _notiz = TextEditingController(text: _t.notiz);
++    _offen = widget.korrektur ? null : _t.naechsteOffene();
++  }
++
++  @override
++  void dispose() {
++    _notiz.dispose();
++    // Korrekturen gleich nachreichen.
++    if (widget.korrektur) unawaited(Future<void>(_s.abgleichen));
++    super.dispose();
++  }
++
++  void _satz(UebungPlan u, int wdh) {
++    final jetzt = DateTime.now();
++    // Doppeltipp mit nassen Fingern soll keinen zweiten Satz erzeugen.
++    if (jetzt.difference(_letzterTipp).inMilliseconds < 700) return;
++    _letzterTipp = jetzt;
++    HapticFeedback.mediumImpact();
++    _s.satzEintragen(_t, u, wdh);
++    if (_t.saetzeVon(u.id).length == u.saetze) {
++      final n = _t.naechsteOffene(u.id);
++      if (n != null) setState(() => _offen = n);
++    }
++  }
++
++  Future<void> _andereWdh(UebungPlan u) async {
++    final v = await _zahlFragen(context, 'Geschaffte Wiederholungen', null,
++        komma: false);
++    if (v != null && v >= 0 && v < 1000) _satz(u, v.round());
++  }
++
++  Future<void> _gewichtTippen(UebungPlan u) async {
++    final v = await _zahlFragen(
++        context,
++        u.koerpergewicht
++            ? 'Zusatzgewicht in kg (minus = Unterstützung)'
++            : 'Gewicht in kg',
++        _s.gewichtVon(_t, u),
++        komma: true);
++    if (v != null && v.abs() < 1000) _s.setGewicht(_t, u, v);
++  }
++
++  Future<void> _satzBearbeiten(UebungPlan u, int i) async {
++    final satz = _t.saetzeVon(u.id)[i];
++    var kg = satz.kg;
++    var wdh = satz.wdh;
++    final aktion = await showModalBottomSheet<String>(
++      context: context,
++      backgroundColor: AppColors.surface,
++      isScrollControlled: true,
++      builder: (ctx) => StatefulBuilder(
++        builder: (ctx, setzen) => SafeArea(
++          child: Padding(
++            padding: const EdgeInsets.all(Sp.screen),
++            child: Column(
++              mainAxisSize: MainAxisSize.min,
++              children: [
++                Text('${u.name}, Satz ${i + 1}', style: AppText.title),
++                const SizedBox(height: Sp.x4),
++                _Regler(
++                  text: u.gewichtText(kg),
++                  minus: () => setzen(() {
++                    kg -= u.schrittKg;
++                    if (!u.koerpergewicht && kg < 0) kg = 0;
++                  }),
++                  plus: () => setzen(() => kg += u.schrittKg),
++                ),
++                const SizedBox(height: Sp.x3),
++                _Regler(
++                  text: '$wdh Wdh.',
++                  minus: () => setzen(() {
++                    if (wdh > 0) wdh--;
++                  }),
++                  plus: () => setzen(() => wdh++),
++                ),
++                const SizedBox(height: Sp.x5),
++                _BreiterKnopf(
++                    text: 'Übernehmen',
++                    onTap: () => Navigator.pop(ctx, 'ok')),
++                TextButton(
++                  onPressed: () => Navigator.pop(ctx, 'weg'),
++                  child: Text('Satz löschen',
++                      style: AppText.body.copyWith(color: AppColors.critical)),
++                ),
++              ],
++            ),
++          ),
++        ),
++      ),
++    );
++    if (aktion == 'ok') _s.satzAendern(_t, u, i, kg, wdh);
++    if (aktion == 'weg') _s.satzLoeschen(_t, u, i);
++  }
++
++  Future<bool> _fragen(String titel, String text, String ja) async =>
++      await showDialog<bool>(
++        context: context,
++        builder: (ctx) => AlertDialog(
++          backgroundColor: AppColors.surface,
++          title: Text(titel, style: AppText.title),
++          content: Text(text, style: AppText.bodySoft),
++          actions: [
++            TextButton(
++              onPressed: () => Navigator.pop(ctx, false),
++              child: const Text('Weiter trainieren'),
++            ),
++            TextButton(
++              onPressed: () => Navigator.pop(ctx, true),
++              child: Text(ja),
++            ),
++          ],
++        ),
++      ) ??
++      false;
++
++  Future<void> _beenden() async {
++    if (_endet) return;
++    final app = context.read<AppState>();
++    final leer = _t.anzahlSaetze == 0;
++    final fehlt = _t.fehlendeSaetze;
++    if (leer) {
++      if (!await _fragen('Training verwerfen?',
++          'Es ist noch kein Satz eingetragen.', 'Verwerfen')) {
++        return;
++      }
++    } else if (fehlt > 0) {
++      if (!await _fragen(
++          'Training beenden?',
++          fehlt == 1
++              ? 'Laut Plan fehlt noch 1 Satz.'
++              : 'Laut Plan fehlen noch $fehlt Sätze.',
++          'Beenden')) {
++        return;
++      }
++    }
++    if (!mounted || _endet) return;
++    setState(() => _endet = true);
++    final id = _t.workoutId;
++    final w = app.activeWorkout;
++    final passt = id != null && w != null && w.workoutId == id;
++
++    if (leer) {
++      _s.verwerfen();
++      if (passt && _t.eigeneAufzeichnung) {
++        try {
++          await app.deleteWorkout(id);
++        } catch (_) {}
++      }
++      if (mounted) Navigator.of(context).pop();
++      return;
++    }
++
++    _s.beenden(); // zuerst: das Protokoll darf an nichts anderem hängen
++    HapticFeedback.heavyImpact();
++    if (!passt) {
++      if (mounted) Navigator.of(context).pop();
++      return;
++    }
++    // Gleicher Abschluss wie auf dem Live-Bildschirm.
++    final snap = WorkoutFinishSnapshot(
++      type: w.type,
++      duration: w.elapsed,
++      peakHr: w.maxHrSeen,
++      calories: w.caloriesOrNull,
++      strain: w.strain,
++      steps: app.workoutStepsMeasured,
++    );
++    await app.stopWorkout();
++    try {
++      await app.repo?.endWorkout(id);
++    } catch (_) {}
++    if (!mounted) return;
++    Navigator.of(context).pushReplacement(
++      themedRoute((_) => WorkoutFinishScreen(id: id, snapshot: snap),
++          name: 'WorkoutFinishScreen'),
++    );
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    return ListenableBuilder(
++      listenable: _s,
++      builder: (context, _) => AppScaffold(
++        title: widget.korrektur
++            ? '${_t.tag.name}, ${datumKurz(_t.start)}'
++            : _t.tag.name,
++        largeTitle: false,
++        header: widget.korrektur ? null : _Uhr(training: _t),
++        body: ListView(
++          padding: EdgeInsets.fromLTRB(
++              Sp.screen, Sp.x3, Sp.screen, dsBottomGutter(context)),
++          children: [
++            for (final u in _t.tag.uebungen) ...[
++              _uebung(u),
++              const SizedBox(height: Sp.x3),
++            ],
++            const SizedBox(height: Sp.x2),
++            TextField(
++              controller: _notiz,
++              minLines: 1,
++              maxLines: 4,
++              style: AppText.body,
++              decoration: const InputDecoration(
++                labelText: 'Notiz (freiwillig)',
++                hintText: 'z. B. Schulter gezwickt, Bank war besetzt',
++              ),
++              onChanged: (v) => _s.setNotiz(_t, v),
++            ),
++            const SizedBox(height: Sp.x4),
++            if (widget.korrektur)
++              _BreiterKnopf(
++                text: 'Fertig',
++                onTap: () => Navigator.of(context).pop(),
++              )
++            else
++              _BreiterKnopf(
++                text: 'Training beenden',
++                onTap: _endet ? null : _beenden,
++              ),
++          ],
++        ),
++      ),
++    );
++  }
++
++  Widget _uebung(UebungPlan u) {
++    final saetze = _t.saetzeVon(u.id);
++    final auf = _offen == u.id;
++    final fertig = saetze.length >= u.saetze;
++    return SurfaceCard(
++      padding: const EdgeInsets.all(Sp.x4),
++      onTap: () => setState(() => _offen = auf ? null : u.id),
++      child: Column(
++        crossAxisAlignment: CrossAxisAlignment.start,
++        children: [
++          Row(
++            children: [
++              Expanded(child: Text(u.name, style: AppText.title)),
++              if (fertig)
++                Icon(Icons.check_circle_rounded,
++                    size: 22, color: AppColors.good)
++              else
++                Text('${saetze.length}/${u.saetze}', style: AppText.label),
++            ],
++          ),
++          const SizedBox(height: 2),
++          Text(
++            '${u.saetze} × ${u.wdhText} · ${u.gewichtText(_s.gewichtVon(_t, u))}',
++            style: AppText.captionMuted,
++          ),
++          if (saetze.isNotEmpty) ...[
++            const SizedBox(height: Sp.x2),
++            Wrap(
++              spacing: Sp.x2,
++              runSpacing: Sp.x2,
++              children: [
++                for (var i = 0; i < saetze.length; i++)
++                  ActionChip(
++                    label: Text(
++                        '${u.gewichtKurz(saetze[i].kg)} × ${saetze[i].wdh}'),
++                    onPressed: () => _satzBearbeiten(u, i),
++                  ),
++              ],
++            ),
++          ],
++          if (auf) ..._eingabe(u, saetze.length),
++        ],
++      ),
++    );
++  }
++
++  List<Widget> _eingabe(UebungPlan u, int bisher) {
++    final von = u.wdhMin - 2 < 1 ? 1 : u.wdhMin - 2;
++    final kg = _s.gewichtVon(_t, u);
++    return [
++      const SizedBox(height: Sp.x2),
++      Text(_letztesText(u, _s.letztesMal(u, ausser: _t)),
++          style: AppText.captionMuted),
++      if (u.hinweis.isNotEmpty) Text(u.hinweis, style: AppText.captionMuted),
++      _MedienKnoepfe(u: u),
++      const SizedBox(height: Sp.x2),
++      _Regler(
++        text: u.gewichtText(kg),
++        minus: () => _s.setGewicht(_t, u, kg - u.schrittKg),
++        plus: () => _s.setGewicht(_t, u, kg + u.schrittKg),
++        onText: () => _gewichtTippen(u),
++      ),
++      const SizedBox(height: Sp.x3),
++      Text(
++        bisher < u.saetze
++            ? 'Satz ${bisher + 1}: geschaffte Wiederholungen antippen'
++            : 'Zusätzlicher Satz: Wiederholungen antippen',
++        style: AppText.label,
++      ),
++      const SizedBox(height: Sp.x2),
++      Wrap(
++        spacing: Sp.x2,
++        runSpacing: Sp.x2,
++        children: [
++          for (var w = von; w <= u.wdhMax + 2; w++)
++            _WdhKnopf(
++              text: '$w',
++              imZiel: w >= u.wdhMin && w <= u.wdhMax,
++              onTap: () => _satz(u, w),
++            ),
++          _WdhKnopf(text: '…', imZiel: false, onTap: () => _andereWdh(u)),
++        ],
++      ),
++    ];
++  }
++}
++
++/// Großer Zahlenknopf, auch mit verschwitzten Fingern zu treffen.
++class _WdhKnopf extends StatelessWidget {
++  final String text;
++  final bool imZiel;
++  final VoidCallback onTap;
++  const _WdhKnopf(
++      {required this.text, required this.imZiel, required this.onTap});
++
++  @override
++  Widget build(BuildContext context) => Semantics(
++        button: true,
++        label: text == '…' ? 'Andere Anzahl' : '$text Wiederholungen',
++        child: Pressable(
++          pressedScale: 0.92,
++          onTap: onTap,
++          child: Container(
++            width: 58,
++            height: 54,
++            alignment: Alignment.center,
++            decoration: BoxDecoration(
++              color: imZiel ? AppColors.accentSoft : AppColors.surfaceAlt,
++              borderRadius: BorderRadius.circular(R.chip),
++            ),
++            child: Text(
++              text,
++              style: AppText.title.copyWith(
++                color: imZiel ? AppColors.onAccentSoft : AppColors.ink,
++              ),
++            ),
++          ),
++        ),
++      );
++}
++
++class _Regler extends StatelessWidget {
++  final String text;
++  final VoidCallback minus;
++  final VoidCallback plus;
++  final VoidCallback? onText;
++  const _Regler(
++      {required this.text,
++      required this.minus,
++      required this.plus,
++      this.onText});
++
++  Widget _knopf(IconData icon, String label, VoidCallback f) => Semantics(
++        button: true,
++        label: label,
++        child: Pressable(
++          pressedScale: 0.92,
++          onTap: f,
++          child: Container(
++            width: 58,
++            height: 54,
++            decoration: BoxDecoration(
++              color: AppColors.surfaceAlt,
++              borderRadius: BorderRadius.circular(R.chip),
++            ),
++            child: Icon(icon, color: AppColors.ink),
++          ),
++        ),
++      );
++
++  @override
++  Widget build(BuildContext context) => Row(
++        children: [
++          _knopf(Icons.remove_rounded, 'Weniger', minus),
++          Expanded(
++            child: InkWell(
++              onTap: onText,
++              child: Padding(
++                padding: const EdgeInsets.symmetric(vertical: Sp.x3),
++                child: Text(text,
++                    textAlign: TextAlign.center, style: AppText.title),
++              ),
++            ),
++          ),
++          _knopf(Icons.add_rounded, 'Mehr', plus),
++        ],
++      );
++}
++
++/// Dauer, Puls und Zeit seit dem letzten Satz; tickt für sich allein.
++class _Uhr extends StatefulWidget {
++  final Training training;
++  const _Uhr({required this.training});
++  @override
++  State<_Uhr> createState() => _UhrState();
++}
++
++class _UhrState extends State<_Uhr> {
++  late final Timer _timer;
++
++  @override
++  void initState() {
++    super.initState();
++    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
++      if (mounted) setState(() {});
++    });
++  }
++
++  @override
++  void dispose() {
++    _timer.cancel();
++    super.dispose();
++  }
++
++  static String _dauer(Duration d) {
++    final s = d.isNegative ? Duration.zero : d;
++    final sek = (s.inSeconds % 60).toString().padLeft(2, '0');
++    final min = s.inMinutes % 60;
++    return s.inHours > 0
++        ? '${s.inHours}:${min.toString().padLeft(2, '0')}:$sek'
++        : '$min:$sek';
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final t = widget.training;
++    final jetzt = DateTime.now();
++    final hr = context.read<AppState>().activeWorkout?.currentHr ?? 0;
++    final z = t.letzterSatz;
++    Widget feld(String name, String wert) => Expanded(
++          child: Column(
++            children: [
++              Text(wert, style: AppText.metricSm),
++              Text(name, style: AppText.captionMuted),
++            ],
++          ),
++        );
++    return Row(
++      children: [
++        feld('Dauer', _dauer(jetzt.difference(t.start))),
++        feld('Puls', hr > 0 ? '$hr' : '–'),
++        feld('Pause', z == null ? '–' : _dauer(jetzt.difference(z))),
++      ],
++    );
++  }
++}
++
++Future<double?> _zahlFragen(BuildContext context, String titel, double? wert,
++    {required bool komma}) {
++  final start = wert == null ? '' : '${wert < 0 ? '-' : ''}${kgZahl(wert)}';
++  var text = start;
++  double? lesen() => double.tryParse(text.trim().replaceAll(',', '.'));
++  return showDialog<double>(
++    context: context,
++    builder: (ctx) => AlertDialog(
++      backgroundColor: AppColors.surface,
++      title: Text(titel, style: AppText.title),
++      content: TextFormField(
++        initialValue: start,
++        autofocus: true,
++        style: AppText.title,
++        keyboardType: komma
++            ? const TextInputType.numberWithOptions(decimal: true, signed: true)
++            : TextInputType.number,
++        onChanged: (v) => text = v,
++        onFieldSubmitted: (_) => Navigator.pop(ctx, lesen()),
++      ),
++      actions: [
++        TextButton(
++          onPressed: () => Navigator.pop(ctx),
++          child: const Text('Abbrechen'),
++        ),
++        TextButton(
++          onPressed: () => Navigator.pop(ctx, lesen()),
++          child: const Text('Übernehmen'),
++        ),
++      ],
++    ),
++  );
++}
+diff --git a/lib/ui/workouts/workouts_screen.dart b/lib/ui/workouts/workouts_screen.dart
+--- a/lib/ui/workouts/workouts_screen.dart
++++ b/lib/ui/workouts/workouts_screen.dart
+@@ -27,6 +27,7 @@
+ import '../../gps/route_models.dart';
+ import 'manual_workout_screen.dart';
+ import '../timer/interval_timer_screen.dart';
++import '../training/training_screens.dart';
+ import 'workout_filter.dart';
+ import 'workout_filter_sheet.dart';
+ import 'workout_types.dart';
+@@ -358,6 +359,11 @@
+           padding: EdgeInsets.fromLTRB(
+               Sp.screen, Sp.x2, Sp.screen, dsBottomGutter(context)),
+           children: [
++            // CM Health v2.5.0: Trainingsplan
++            TrainingPlanCard(onZurueck: () {
++              if (mounted) _load();
++            }),
++            const SizedBox(height: Sp.x4),
+             if (!_loading && _suggestions.isNotEmpty) ...[
+               const SectionHeader('Vorgeschlagene Workouts'),
+               for (final s in _suggestions)
+diff --git a/pubspec.yaml b/pubspec.yaml
+--- a/pubspec.yaml
++++ b/pubspec.yaml
+@@ -6,7 +6,7 @@
+ # Watch App" targets in ios/Runner.xcodeproj/project.pbxproj — they aren't wired
+ # to FLUTTER_BUILD_NAME/FLUTTER_BUILD_NUMBER. See guides/IOS_INSTALLATION.md
+ # "Version Numbers".
+-version: 2.4.0+140
++version: 2.5.0+150
+ 
+ environment:
+   sdk: ^3.11.4
+@@ -175,6 +175,7 @@
+   # initializes; dismissed the instant the route gate resolves. See
+   # lib/ui/splash/boot_splash.dart.
+   video_player: ^2.9.2
++  webview_flutter: ^4.10.0 # CM v2.5.0: 3D-Animation der Übungen
+ 
+   # Share recap cards (rendered card → image → share sheet).
+   share_plus: ^10.1.4
